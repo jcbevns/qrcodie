@@ -43,3 +43,12 @@ to manage NetworkManager (the default on desktop installs).
 Parses the standard `WIFI:T:WPA;S:ssid;P:password;;` payload, including
 backslash escapes (`\;`, `\:`, `\\`, ...) that Android uses for special
 characters, plus `H:true` for hidden networks.
+
+## Decoding
+
+Uses [zedbar](https://zedbar.org), a pure-Rust port of the ZBar library —
+the same engine as CoBang and zbarcam. ZBar thresholds adaptively along
+scan lines (no global black/white decision), retries undecoded finder
+regions at higher zoom, and can detect dark-mode (inverted) QR codes.
+Press `d` in the window to inspect the full-resolution luma frame the
+decoder receives.

@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use rscam::{Camera, Config};
 use sdl2::event::Event;
 use sdl2::keyboard::Keycode;
@@ -11,7 +11,6 @@ use std::process::Command;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-mod binarize;
 mod font;
 mod panel;
 use panel::Panel;
@@ -129,6 +128,20 @@ fn list_video_devices() -> Vec<String> {
 
 fn fatal_popup(title: &str, msg: &str) {
     let _ = show_simple_message_box(MessageBoxFlag::ERROR, title, msg, None);
+}
+
+/// Quick brightness/contrast diagnostic: (mean, stddev) of a sampled image.
+fn brightness_stats(luma: &[u8]) -> (f64, f64) {
+    let step = (luma.len() / 4096).max(1);
+    let samples: Vec<u64> = luma.iter().step_by(step).map(|&v| v as u64).collect();
+    let n = samples.len() as f64;
+    let mean = samples.iter().sum::<u64>() as f64 / n;
+    let var = samples
+        .iter()
+        .map(|&v| (v as f64 - mean) * (v as f64 - mean))
+        .sum::<f64>()
+        / n;
+    (mean, var.sqrt())
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -561,17 +574,24 @@ fn main() -> Result<()> {
     let mut connecting: Option<JoinHandle<Result<bool, String>>> = None;
     let mut connecting_ssid: Option<String> = None;
     let mut last_decode_cost = Duration::ZERO;
-    let mut pref_strategy = 0usize;
     let mut debug_view = false;
-    let mut debug_label = "local";
+    let debug_label = "luma";
+
+    // zbar scanner: reused across frames. It scans along lines with its own
+    // adaptive thresholding; retry_undecoded_regions crops+upscales small
+    // codes automatically, and test_inverted handles dark-mode QR codes.
+    let scanner_config = zedbar::DecoderConfig::new()
+        .enable(zedbar::config::QrCode)
+        .test_inverted(true)
+        .retry_undecoded_regions(true)
+        .scan_density(2, 2);
+    let mut scanner = zedbar::Scanner::with_config(scanner_config);
 
     // Reusable frame buffers
     let mut y_full = vec![0u8; cam_w * cam_h];
     let mut y_disp = vec![0u8; preview_w * preview_h];
     let mut u_disp = vec![128u8; preview_w * preview_h / 4];
     let mut v_disp = vec![128u8; preview_w * preview_h / 4];
-    let mut local_b = binarize::LocalBinarizer::new(cam_w, cam_h, 45, 88);
-    let mut otsu_bm = vec![0u8; cam_w * cam_h];
     let mut debug_y = vec![128u8; cam_w * cam_h];
     let debug_uv = vec![128u8; cam_w * cam_h / 4];
 
@@ -723,174 +743,92 @@ fn main() -> Result<()> {
             )
             .unwrap();
 
-        // ---- decode pipeline ----
+        // ---- decode with zbar (the engine CoBang and zbarcam use) ----
         //
-        // When a grid is found but decode fails, the usual culprit is
-        // binarization. So we keep several opinions and try them in order,
-        // remembering the last one that worked. If everything fails, a
-        // zoomed-in retry on the detected region gives small codes another
-        // chance. Press `d` to see exactly what the decoder sees.
-        let mut decoded: Option<(String, &'static str)> = None;
-        let mut grids_found = false;
-        let mut img_bbox: Option<[i32; 4]> = None;
-        let mut last_err: Option<String> = None;
-        let t0 = Instant::now();
-
-        macro_rules! decode_grids {
-            ($grids:expr, $name:expr) => {
-                for grid in ($grids) {
-                    match grid.decode() {
-                        Ok((_, content)) => {
-                            if content == last_decoded {
-                                continue;
-                            }
-                            last_decoded = content.clone();
-                            decoded = Some((content, $name));
-                            break;
-                        }
-                        Err(e) => {
-                            last_err = Some(format!("{:?}", e));
-                        }
-                    }
-                }
-            };
-        }
-
-        let names: [&'static str; 3] = ["local", "rqrr", "otsu"];
-        let order = [
-            pref_strategy,
-            (pref_strategy + 1) % 3,
-            (pref_strategy + 2) % 3,
-        ];
+        // zbar scans along scan lines with its own internal adaptive
+        // thresholding — there is no global "is it black or white"
+        // decision, which is what made the rqrr pipeline struggle on
+        // phone-screen codes. QR finder patterns that cannot be decoded
+        // are still reported, which we use as aiming feedback;
+        // `retry_undecoded_regions` re-crops and upscales them inside
+        // zedbar, standing in for our old manual zoom retry.
+        let mut qr_bbox: Option<[i32; 4]> = None;
+        let mut finder_bbox: Option<[i32; 4]> = None;
 
         let decoding_allowed = pending.is_none() && connecting.is_none();
         let budget_ok = last_decode_cost < Duration::from_millis(50);
 
         if decoding_allowed && (budget_ok || frame_count.is_multiple_of(2)) {
-            'strategies: for &s in &order {
-                let prepared = match s {
-                    0 => {
-                        local_b.binarize(&y_full);
-                        debug_y.copy_from_slice(local_b.bitmap());
-                        debug_label = "local";
-                        rqrr::PreparedImage::prepare_from_bitmap(cam_w, cam_h, |x, y| {
-                            local_b.bitmap()[y * cam_w + x] != 0
-                        })
-                    }
-                    1 => {
-                        debug_label = "rqrr";
-                        rqrr::PreparedImage::prepare_from_greyscale(cam_w, cam_h, |x, y| {
-                            y_full[y * cam_w + x]
-                        })
-                    }
-                    _ => {
-                        let t = binarize::otsu_threshold(&y_full);
-                        for (i, &v) in y_full.iter().enumerate() {
-                            otsu_bm[i] = if v <= t { 255 } else { 0 };
-                        }
-                        debug_y.copy_from_slice(&otsu_bm);
-                        debug_label = "otsu";
-                        rqrr::PreparedImage::prepare_from_bitmap(cam_w, cam_h, |x, y| {
-                            otsu_bm[y * cam_w + x] != 0
-                        })
-                    }
-                };
-                let mut prepared = prepared;
-                let grids = prepared.detect_grids();
-                if let Some(g) = grids.first() {
-                    grids_found = true;
-                    let mut bbox = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
-                    for p in g.bounds.iter() {
-                        bbox[0] = bbox[0].min(p.x);
-                        bbox[1] = bbox[1].min(p.y);
-                        bbox[2] = bbox[2].max(p.x);
-                        bbox[3] = bbox[3].max(p.y);
-                    }
-                    img_bbox = Some(bbox);
-                }
-                decode_grids!(grids, names[s]);
-                if decoded.is_some() {
-                    pref_strategy = s;
-                    break 'strategies;
-                }
-            }
-
-            // Zoomed retry on the detected region — rescues small codes.
-            if decoded.is_none() && grids_found {
-                if let Some([bx0, by0, bx1, by1]) = img_bbox {
-                    let mw = (bx1 - bx0) / 4 + 20;
-                    let mh = (by1 - by0) / 4 + 20;
-                    let x0 = (bx0 - mw).max(0) as usize;
-                    let y0 = (by0 - mh).max(0) as usize;
-                    let x1 = (bx1 + mw).min(cam_w as i32) as usize;
-                    let y1 = (by1 + mh).min(cam_h as i32) as usize;
-                    let (cw0, ch0) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
-                    if cw0 > 10 && ch0 > 10 {
-                        let f = ((500.0 / cw0.max(ch0) as f32) as usize).clamp(1, 4);
-                        let (zw, zh) = (cw0 * f, ch0 * f);
-                        let mut zluma = vec![0u8; zw * zh];
-                        for y in 0..zh {
-                            let sy0 = y0 + y / f;
-                            for x in 0..zw {
-                                zluma[y * zw + x] = y_full[sy0 * cam_w + x0 + x / f];
-                            }
-                        }
-                        let mut zb = binarize::LocalBinarizer::new(zw, zh, 21, 88);
-                        zb.binarize(&zluma);
-                        let prepared = rqrr::PreparedImage::prepare_from_bitmap(zw, zh, |x, y| {
-                            zb.bitmap()[y * zw + x] != 0
-                        });
-                        let mut prepared = prepared;
-                        let grids = prepared.detect_grids();
-                        decode_grids!(grids, "zoom");
-                        if decoded.is_some() {
-                            pref_strategy = 0;
-                        }
-                    }
-                }
-            }
+            let t0 = Instant::now();
+            let mut zimg = zedbar::Image::from_gray(&y_full, cam_w as u32, cam_h as u32)
+                .context("zedbar rejected the frame")?;
+            let result = scanner.scan(&mut zimg);
             last_decode_cost = t0.elapsed();
 
-            if let Some((content, strat)) = decoded {
-                flash_color = panel::OK;
-                flash_until = frame_count + 10;
-                ui.panel.log(
-                    &format!("[{:04}] decoded ({strat}): {}", frame_count, content),
-                    panel::DATA,
-                );
-                println!("\n🎯 QR Code detected and decoded!");
-                println!("Raw content: {}\n", content);
+            if let Some(sym) = result.iter().find(|s| s.data_string().is_some()) {
+                let content = sym
+                    .data_string()
+                    .unwrap_or_default()
+                    .trim_end()
+                    .to_string();
+                if let Some(b) = sym.bounds() {
+                    qr_bbox = Some([
+                        b.x,
+                        b.y,
+                        b.x + b.width as i32,
+                        b.y + b.height as i32,
+                    ]);
+                }
+                if content != last_decoded {
+                    last_decoded = content.clone();
+                    flash_color = panel::OK;
+                    flash_until = frame_count + 10;
+                    ui.panel.log(
+                        &format!("[{:04}] decoded: {}", frame_count, content),
+                        panel::DATA,
+                    );
+                    println!("\n🎯 QR Code detected and decoded!");
+                    println!("Raw content: {}\n", content);
 
-                match parse_wifi_string(&content) {
-                    Some((ssid, password, security, hidden)) => {
-                        pending = Some(Pending {
-                            ssid,
-                            password,
-                            security,
-                            hidden,
-                        });
-                        status = Status::Confirming;
-                        ui.panel.log(
-                            &format!(
-                                "connect to \"{}\"? y/n in the window",
-                                pending.as_ref().unwrap().ssid
-                            ),
-                            panel::WARN,
-                        );
-                    }
-                    None => {
-                        status = Status::NotWifi;
-                        ui.panel.log("not a wifi code", panel::WARN);
-                        println!("📄 Not a Wi-Fi QR code — continuing to scan...\n");
+                    match parse_wifi_string(&content) {
+                        Some((ssid, password, security, hidden)) => {
+                            pending = Some(Pending {
+                                ssid,
+                                password,
+                                security,
+                                hidden,
+                            });
+                            status = Status::Confirming;
+                            ui.panel.log(
+                                &format!(
+                                    "connect to \"{}\"? y/n in the window",
+                                    pending.as_ref().unwrap().ssid
+                                ),
+                                panel::WARN,
+                            );
+                        }
+                        None => {
+                            status = Status::NotWifi;
+                            ui.panel.log("not a wifi code", panel::WARN);
+                            println!("📄 Not a Wi-Fi QR code — continuing to scan...\n");
+                        }
                     }
                 }
-            } else if grids_found {
+            } else if !result.finder_regions().is_empty() {
+                // QR-like pattern seen but not readable yet — aiming feedback
+                if let Some(r) = result.finder_regions().first() {
+                    finder_bbox = Some([
+                        r.x as i32,
+                        r.y as i32,
+                        r.x as i32 + r.width as i32,
+                        r.y as i32 + r.height as i32,
+                    ]);
+                }
                 status = Status::Failed;
-                flash_color = panel::ERR;
+                flash_color = panel::WARN;
                 flash_until = frame_count + 5;
-                // one throttled log line with a hint if the image itself is bad
                 if frame_count - last_fail.1 > 30 {
-                    let (mean, sd) = binarize::brightness_stats(&y_full);
+                    let (mean, sd) = brightness_stats(&y_full);
                     let hint = if mean > 200.0 {
                         " | very bright: lower the phone screen brightness"
                     } else if sd < 20.0 {
@@ -898,13 +836,9 @@ fn main() -> Result<()> {
                     } else {
                         ""
                     };
-                    let err = last_err.unwrap_or_else(|| "no grids".to_string());
-                    last_fail = (err.clone(), frame_count);
+                    last_fail = (String::new(), frame_count);
                     ui.panel.log(
-                        &format!(
-                            "[{:04}] decode failed{}: {}",
-                            frame_count, hint, err
-                        ),
+                        &format!("[{:04}] qr found, not readable yet{}", frame_count, hint),
                         panel::ERR,
                     );
                 }
@@ -913,8 +847,9 @@ fn main() -> Result<()> {
             }
         }
 
-        // debug texture: the decoder's own view
+        // debug view: the full-resolution luma plane the decoder receives
         if debug_view {
+            debug_y.copy_from_slice(&y_full);
             ui.debug_tex
                 .update_yuv(
                     None,
@@ -928,9 +863,10 @@ fn main() -> Result<()> {
                 .unwrap();
         }
 
-        // display-space bounding box for the overlay
+        // display-space bounding box for the overlay (decoded code wins
+        // over the mere finder-pattern hint)
         let scale = preview_w as f32 / cam_w as f32;
-        let disp_bbox: Option<[i32; 4]> = img_bbox.map(|[x0, y0, x1, y1]| {
+        let disp_bbox: Option<[i32; 4]> = (qr_bbox.or(finder_bbox)).map(|[x0, y0, x1, y1]| {
             let pad = (10.0 * scale) as i32;
             [
                 ((x0 as f32 * scale) as i32 - pad).max(0),
