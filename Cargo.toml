@@ -19,7 +19,7 @@ zedbar = { version = "0.7", default-features = false, features = [
     "databar",
     "i25",
 ] }
-anyhow = "1.0"
+anyhow = "1.0.105"
 sdl2 = "0.37"
 libc = "0.2"
 

@@ -116,6 +116,21 @@ fn parse_wifi_string(data: &str) -> Option<(String, String, String, bool)> {
     }
 }
 
+/// Display-safe form of decoded content: Wi-Fi passwords are masked so they
+/// never land in the log panel or in stdout/journald when launched from a
+/// desktop launcher. The confirmation dialog still shows the real password.
+fn redacted(content: &str) -> String {
+    match parse_wifi_string(content) {
+        Some((ssid, _pw, security, hidden)) => format!(
+            "WIFI:T:{};S:{}{};P:***",
+            if security.is_empty() { "WPA" } else { &security },
+            ssid,
+            if hidden { ";H:true" } else { "" }
+        ),
+        None => content.to_string(),
+    }
+}
+
 fn list_video_devices() -> Vec<String> {
     let mut found = Vec::new();
     if let Ok(entries) = std::fs::read_dir("/dev") {
@@ -761,7 +776,9 @@ fn main() -> Result<()> {
                 Event::Quit { .. } => quit = true,
                 Event::KeyDown { keycode: Some(k), .. } => match modal.as_ref() {
                     Some(Modal::Wifi(_)) => match k {
-                        Keycode::Y | Keycode::Return => action = Some(ModalAction::Connect),
+                        // connecting to an unknown network is destructive:
+                        // require an explicit `y`, never a stray Enter
+                        Keycode::Y => action = Some(ModalAction::Connect),
                         Keycode::N | Keycode::Escape => action = Some(ModalAction::Skip),
                         Keycode::Q => quit = true,
                         _ => {}
@@ -976,12 +993,13 @@ fn main() -> Result<()> {
                     last_decoded = content.clone();
                     flash_color = panel::OK;
                     flash_until = frame_count + 10;
+                    let shown = redacted(&content);
                     ui.panel.log(
-                        &format!("[{:04}] decoded ({}): {}", frame_count, kind, content),
+                        &format!("[{:04}] decoded ({}): {}", frame_count, kind, shown),
                         panel::DATA,
                     );
                     println!("\n🎯 QR Code detected and decoded!");
-                    println!("Raw content: {}\n", content);
+                    println!("Raw content: {}\n", shown);
 
                     match parse_wifi_string(&content) {
                         Some((ssid, password, security, hidden)) => {
@@ -1038,8 +1056,13 @@ fn main() -> Result<()> {
                         panel::ERR,
                     );
                 }
-            } else if flash_until <= frame_count {
-                status = Status::Scanning;
+            } else {
+                // no code in view at all: forget the last decode so the same
+                // code can prompt again after being skipped or re-shown
+                last_decoded.clear();
+                if flash_until <= frame_count {
+                    status = Status::Scanning;
+                }
             }
         }
 
@@ -1127,6 +1150,15 @@ mod tests {
         assert_eq!(found, vec![text]);
         // non-Wi-Fi content must never produce credentials
         assert!(parse_wifi_string(&found[0]).is_none());
+    }
+
+    #[test]
+    fn redacts_wifi_passwords_for_logs() {
+        let shown = redacted("WIFI:T:WPA;S:HomeNet;P:hunter2;;");
+        assert!(!shown.contains("hunter2"), "password leaked: {shown}");
+        assert!(shown.contains("HomeNet"));
+        // non-wifi content passes through untouched
+        assert_eq!(redacted("https://example.com"), "https://example.com");
     }
 
     #[test]

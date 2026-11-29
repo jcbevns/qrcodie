@@ -3,3 +3,4 @@ screenshots/*.bmp
 result
 result-*
 *-link
+*.sync-conflict-*

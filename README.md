@@ -48,6 +48,13 @@ decodes; nmcli connects.
 - no daemon, no config, nothing in the background — it exits once connected
 - runtime needs only SDL2 + libv4l (system libs you already have on a desktop)
 
+## trust
+
+- connecting always needs an explicit `y` — a random QR can't silently
+  hijack your network. press `n` on codes you don't trust.
+- passwords never get logged or printed; only the in-window dialog shows them
+- `nmcli` runs without a shell, so an SSID can't inject commands
+
 ## hacking
 
 ```
