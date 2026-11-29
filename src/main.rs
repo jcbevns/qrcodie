@@ -377,7 +377,6 @@ fn nmcli_connect(ssid: String, password: String, open: bool) -> Result<bool, Str
 struct Ui<'a, T: RenderTarget> {
     canvas: Canvas<T>,
     camera_tex: Texture<'a>,
-    debug_tex: Texture<'a>,
     panel: Panel<'a>,
     preview_w: usize,
     preview_h: usize,
@@ -391,8 +390,6 @@ impl<'a, T: RenderTarget> Ui<'a, T> {
         flash: Option<Rgba>,
         qr_bbox: Option<[i32; 4]>,
         modal: Option<&ModalUi>,
-        show_debug: bool,
-        debug_label: &str,
     ) {
         self.panel.sync();
         let c = &mut self.canvas;
@@ -401,13 +398,8 @@ impl<'a, T: RenderTarget> Ui<'a, T> {
         c.clear();
 
         // camera preview (left) and panel (right)
-        let cam_src: &Texture<'a> = if show_debug {
-            &self.debug_tex
-        } else {
-            &self.camera_tex
-        };
         c.copy(
-            cam_src,
+            &self.camera_tex,
             None,
             Rect::new(0, 0, self.preview_w as u32, self.preview_h as u32),
         )
@@ -460,14 +452,6 @@ impl<'a, T: RenderTarget> Ui<'a, T> {
         let (r, g, b, a) = status.color();
         c.set_draw_color(Color::RGBA(r, g, b, a));
         draw_text(c, 18, 13, text);
-
-        if show_debug {
-            c.set_draw_color(Color::RGBA(8, 9, 12, 170));
-            let dw = (font::text_width(debug_label) + 12) as u32;
-            let _ = c.fill_rect(Rect::new(10, 10 + ph as i32 + 6, dw, 19));
-            c.set_draw_color(Color::RGBA(200, 200, 210, 255));
-            draw_text(c, 16, 10 + ph as i32 + 12, debug_label);
-        }
 
         // modal dialog (wifi confirm / copy content)
         if let Some(ui) = modal {
@@ -629,9 +613,8 @@ Usage: qrcodie [DEVICE]
 
   DEVICE  camera device (default: /dev/video0)
 
-Keys: y/n confirm at the prompt, d toggles the decoder's view,
-q quits. Everything happens in the window — no terminal needed.
-Exits after a successful connect."
+Keys: y connect, n skip, c copy, q quit. Everything happens in the
+window — no terminal needed. Exits after a successful connect."
     );
 }
 
@@ -712,9 +695,6 @@ fn main() -> Result<()> {
     let camera_tex = texture_creator
         .create_texture_streaming(PixelFormatEnum::IYUV, preview_w as u32, preview_h as u32)
         .unwrap();
-    let debug_tex = texture_creator
-        .create_texture_streaming(PixelFormatEnum::IYUV, cam_w as u32, cam_h as u32)
-        .unwrap();
 
     let mut panel = Panel::new(&texture_creator, PANEL_W, win_h);
     panel.log(
@@ -722,17 +702,16 @@ fn main() -> Result<()> {
         panel::DIM,
     );
     panel.log("show a wifi QR code to the camera", panel::DIM);
-    panel.log("d: decoder view, q: quit", panel::DIM);
+    panel.log("q: quit", panel::DIM);
 
     let mut ui = Ui {
         canvas,
         camera_tex,
-        debug_tex,
         panel,
         preview_w,
         preview_h,
     };
-    ui.present(Status::Scanning, None, None, None, false, "");
+    ui.present(Status::Scanning, None, None, None);
 
     let clipboard = video.clipboard();
     let mut event_pump = sdl.event_pump().unwrap();
@@ -746,8 +725,6 @@ fn main() -> Result<()> {
     let mut connecting: Option<JoinHandle<Result<bool, String>>> = None;
     let mut connecting_ssid: Option<String> = None;
     let mut last_decode_cost = Duration::ZERO;
-    let mut debug_view = false;
-    let debug_label = "luma";
 
     // zbar scanner: reused across frames. It scans along lines with its own
     // adaptive thresholding; retry_undecoded_regions crops+upscales small
@@ -764,8 +741,6 @@ fn main() -> Result<()> {
     let mut y_disp = vec![0u8; preview_w * preview_h];
     let mut u_disp = vec![128u8; preview_w * preview_h / 4];
     let mut v_disp = vec![128u8; preview_w * preview_h / 4];
-    let mut debug_y = vec![128u8; cam_w * cam_h];
-    let debug_uv = vec![128u8; cam_w * cam_h / 4];
 
     'running: loop {
         // ---- events (state-dependent): keyboard + mouse ----
@@ -791,16 +766,6 @@ fn main() -> Result<()> {
                     },
                     None => match k {
                         Keycode::Q | Keycode::Escape => quit = true,
-                        Keycode::D => {
-                            debug_view = !debug_view;
-                            ui.panel.log(
-                                &format!(
-                                    "decoder view: {}",
-                                    if debug_view { "on" } else { "off" }
-                                ),
-                                panel::DIM,
-                            );
-                        }
                         _ => {}
                     },
                 },
@@ -882,7 +847,7 @@ fn main() -> Result<()> {
                             ui.panel.log(&format!("connected to \"{}\"", ssid), panel::OK);
                         }
                         println!("✅ Connected");
-                        ui.present(status, Some(panel::OK), None, None, debug_view, debug_label);
+                        ui.present(status, Some(panel::OK), None, None);
                         std::thread::sleep(Duration::from_millis(1500));
                         break 'running;
                     }
@@ -1066,22 +1031,6 @@ fn main() -> Result<()> {
             }
         }
 
-        // debug view: the full-resolution luma plane the decoder receives
-        if debug_view {
-            debug_y.copy_from_slice(&y_full);
-            ui.debug_tex
-                .update_yuv(
-                    None,
-                    &debug_y,
-                    cam_w,
-                    &debug_uv,
-                    cam_w / 2,
-                    &debug_uv,
-                    cam_w / 2,
-                )
-                .unwrap();
-        }
-
         // display-space bounding box for the overlay (decoded code wins
         // over the mere finder-pattern hint)
         let scale = preview_w as f32 / cam_w as f32;
@@ -1102,8 +1051,6 @@ fn main() -> Result<()> {
             flashing.then_some(flash_color),
             disp_bbox,
             modal_layout.as_ref(),
-            debug_view,
-            debug_label,
         );
     }
 

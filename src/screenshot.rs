@@ -87,9 +87,6 @@ mod screenshots {
         let camera_tex = tc
             .create_texture_streaming(PixelFormatEnum::IYUV, PREVIEW_W as u32, PH as u32)
             .unwrap();
-        let debug_tex = tc
-            .create_texture_streaming(PixelFormatEnum::IYUV, CAM_W as u32, CAM_H as u32)
-            .unwrap();
         let mut panel = Panel::new(&tc, PANEL_W, PH);
         panel.log("camera: /dev/video0 (1280x720 @10fps)", panel::DIM);
         panel.log("show a wifi QR code to the camera", panel::DIM);
@@ -98,7 +95,6 @@ mod screenshots {
         let mut ui = Ui {
             canvas,
             camera_tex,
-            debug_tex,
             panel,
             preview_w: PREVIEW_W,
             preview_h: PH,
@@ -140,7 +136,7 @@ mod screenshots {
 
         // ---- shot 1: scanning
         ui.panel.log("[0009] qr found, not readable yet", panel::ERR);
-        ui.present(Status::Scanning, None, None, None, false, "");
+        ui.present(Status::Scanning, None, None, None);
         ui.canvas
             .surface()
             .save_bmp("screenshots/01-scanning.bmp")
@@ -159,14 +155,7 @@ mod screenshots {
             .log(&format!("[0018] decoded: {}", payload), panel::DATA);
         ui.panel
             .log("connect to \"HomeNet\"? y/n in the window", panel::WARN);
-        ui.present(
-            Status::Confirming,
-            Some(panel::OK),
-            disp_bbox,
-            Some(&mui),
-            false,
-            "",
-        );
+        ui.present(Status::Confirming, Some(panel::OK), disp_bbox, Some(&mui));
         ui.canvas
             .surface()
             .save_bmp("screenshots/02-connect.bmp")
@@ -190,14 +179,7 @@ mod screenshots {
         );
         ui.panel
             .log("non-wifi content: c to copy, n to skip", panel::WARN);
-        ui.present(
-            Status::CopyConfirm,
-            None,
-            disp_bbox,
-            Some(&mui),
-            false,
-            "",
-        );
+        ui.present(Status::CopyConfirm, None, disp_bbox, Some(&mui));
         ui.canvas
             .surface()
             .save_bmp("screenshots/03-copy.bmp")

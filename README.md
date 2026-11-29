@@ -38,7 +38,7 @@ qrcodie              # /dev/video0
 qrcodie /dev/video2
 ```
 
-`y` connect · `n` skip · `c` copy · `d` decoder view · `q` quit
+`y` connect · `n` skip · `c` copy · `q` quit
 (mouse works on the dialog buttons)
 
 ## how
