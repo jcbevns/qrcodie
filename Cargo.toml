@@ -1,0 +1,15 @@
+[package]
+name = "qrcodie"
+version = "0.2.0"
+edition = "2021"
+description = "Scan Wi-Fi QR codes with your webcam and connect via NetworkManager"
+
+[dependencies]
+rscam = "0.5"
+rqrr = "0.7"
+anyhow = "1.0"
+sdl2 = "0.37"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
