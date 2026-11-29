@@ -1,2 +1,5 @@
 /target
 screenshots/*.bmp
+result
+result-*
+*-link

@@ -8,7 +8,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "qrcodie";
-  version = "0.5.0";
+  version = "0.5.2";
 
   # prune the build dir, keep everything else
   src = lib.cleanSourceWith {
@@ -23,6 +23,23 @@ rustPlatform.buildRustPackage {
     SDL2
     libv4l
   ];
+
+  postInstall = ''
+    mkdir -p $out/share/applications $out/share/icons/hicolor/scalable/apps
+    cp ${./assets/qrcodie.svg} $out/share/icons/hicolor/scalable/apps/qrcodie.svg
+    cat > $out/share/applications/qrcodie.desktop <<EOF
+[Desktop Entry]
+Type=Application
+Name=qrcodie
+GenericName=Wi-Fi QR scanner
+Comment=Point a webcam at a Wi-Fi QR code - the laptop joins the network
+Exec=qrcodie
+Terminal=false
+Icon=qrcodie
+Categories=Utility;Network;
+Keywords=qr;wifi;scanner;webcam;
+EOF
+  '';
 
   meta = with lib; {
     description = "Point a webcam at a Wi-Fi QR code — the laptop joins the network";
