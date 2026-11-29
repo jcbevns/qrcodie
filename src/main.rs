@@ -894,6 +894,85 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Render text into a synthetic camera "frame": a greyscale luma buffer
+    /// containing a QR code. This exercises the exact same decode path as
+    /// live scanning (zedbar scanner, same config) without camera hardware.
+    fn render_qr_frame(text: &str, module: usize, quiet: usize, invert: bool) -> (Vec<u8>, u32) {
+        use qrcodegen::QrCode;
+
+        let qr = QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium).expect("qr encode");
+        let n = qr.size() as usize;
+        let dim = (n + 2 * quiet) * module;
+
+        let bg: u8 = if invert { 0 } else { 255 };
+        let fg: u8 = if invert { 255 } else { 0 };
+        let mut buf = vec![bg; dim * dim];
+        for y in 0..n {
+            for x in 0..n {
+                if qr.get_module(x as i32, y as i32) {
+                    for dy in 0..module {
+                        for dx in 0..module {
+                            let px = (quiet + x) * module + dx;
+                            let py = (quiet + y) * module + dy;
+                            buf[py * dim + px] = fg;
+                        }
+                    }
+                }
+            }
+        }
+        (buf, dim as u32)
+    }
+
+    fn scan_frame(frame: &[u8], dim: u32) -> Vec<String> {
+        let config = zedbar::DecoderConfig::new()
+            .enable(zedbar::config::QrCode)
+            .test_inverted(true)
+            .retry_undecoded_regions(true)
+            .scan_density(2, 2);
+        let mut scanner = zedbar::Scanner::with_config(config);
+        let mut img = zedbar::Image::from_gray(frame, dim, dim).expect("synthetic frame");
+        scanner
+            .scan(&mut img)
+            .iter()
+            .filter_map(|s| s.data_string().map(|d| d.trim_end().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn decodes_wifi_payload_from_synthetic_frame() {
+        let text = "WIFI:T:WPA;S:TestNet;P:hunter2;;";
+        let (frame, dim) = render_qr_frame(text, 8, 4, false);
+        let found = scan_frame(&frame, dim);
+        assert_eq!(found, vec![text]);
+
+        // and the parsed credentials round-trip
+        let (ssid, pass, sec, hidden) = parse_wifi_string(&found[0]).unwrap();
+        assert_eq!(ssid, "TestNet");
+        assert_eq!(pass, "hunter2");
+        assert_eq!(sec, "WPA");
+        assert!(!hidden);
+    }
+
+    #[test]
+    fn decodes_inverted_dark_mode_frame() {
+        // Android shows inverted (white-on-black) QR codes in dark theme
+        let text = "WIFI:T:WPA;S:DarkMode;P:n3ght;;";
+        let (frame, dim) = render_qr_frame(text, 8, 4, true);
+        let found = scan_frame(&frame, dim);
+        assert_eq!(found, vec![text]);
+        assert_eq!(parse_wifi_string(&found[0]).unwrap().0, "DarkMode");
+    }
+
+    #[test]
+    fn decodes_url_payload_but_does_not_connect() {
+        let text = "https://github.com/jcbevns/qrcodie";
+        let (frame, dim) = render_qr_frame(text, 8, 4, false);
+        let found = scan_frame(&frame, dim);
+        assert_eq!(found, vec![text]);
+        // non-Wi-Fi content must never produce credentials
+        assert!(parse_wifi_string(&found[0]).is_none());
+    }
+
     #[test]
     fn parses_standard_payload() {
         let (ssid, pass, sec, hidden) =

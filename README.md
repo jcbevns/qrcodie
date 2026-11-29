@@ -44,6 +44,17 @@ Parses the standard `WIFI:T:WPA;S:ssid;P:password;;` payload, including
 backslash escapes (`\;`, `\:`, `\\`, ...) that Android uses for special
 characters, plus `H:true` for hidden networks.
 
+## Testing
+
+The decoder is tested without camera hardware: tests render synthetic QR
+codes into greyscale "frame buffers" and push them through the exact same
+zedbar scanner config as live scanning — normal codes, dark-mode
+(inverted) codes, and non-Wi-Fi payloads.
+
+```
+cargo test
+```
+
 ## Decoding
 
 Uses [zedbar](https://zedbar.org), a pure-Rust port of the ZBar library —
@@ -52,3 +63,9 @@ scan lines (no global black/white decision), retries undecoded finder
 regions at higher zoom, and can detect dark-mode (inverted) QR codes.
 Press `d` in the window to inspect the full-resolution luma frame the
 decoder receives.
+
+## License
+
+GPL-3.0-or-later for qrcodie itself. Links against
+[zedbar](https://zedbar.org) (LGPL-3.0-or-later), rscam, and SDL2 — all
+free-software friendly.
