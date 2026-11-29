@@ -4,7 +4,6 @@
 use crate::font;
 use sdl2::pixels::PixelFormatEnum;
 use sdl2::render::{Texture, TextureCreator};
-use sdl2::video::WindowContext;
 
 pub type Color = (u8, u8, u8, u8);
 
@@ -30,8 +29,8 @@ pub struct Panel<'a> {
 }
 
 impl<'a> Panel<'a> {
-    pub fn new(
-        creator: &'a TextureCreator<WindowContext>,
+    pub fn new<V>(
+        creator: &'a TextureCreator<V>,
         width: usize,
         height: usize,
     ) -> Self {
@@ -71,8 +70,17 @@ impl<'a> Panel<'a> {
     pub fn sync(&mut self) {
         if self.dirty {
             self.rasterize();
+            self.texture
+                .update(None, &self.buf, self.width * 4)
+                .unwrap();
             self.dirty = false;
         }
+    }
+
+    /// Drop the most recent log line (screenshot generator composes states).
+    pub fn lines_last_removed(&mut self) {
+        self.lines.pop();
+        self.dirty = true;
     }
 
     fn rasterize(&mut self) {

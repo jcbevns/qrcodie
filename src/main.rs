@@ -5,7 +5,8 @@ use sdl2::keyboard::Keycode;
 use sdl2::messagebox::{show_simple_message_box, MessageBoxFlag};
 use sdl2::pixels::{Color, PixelFormatEnum};
 use sdl2::rect::Rect;
-use sdl2::render::{BlendMode, Canvas, Texture};
+use sdl2::render::{BlendMode, Canvas, RenderTarget, Texture};
+use sdl2::surface::Surface;
 use std::os::unix::fs::DirBuilderExt;
 use std::process::Command;
 use std::thread::JoinHandle;
@@ -13,6 +14,10 @@ use std::time::{Duration, Instant};
 
 mod font;
 mod panel;
+#[cfg(test)]
+mod synth;
+#[cfg(test)]
+mod screenshot;
 use panel::Panel;
 
 const PANEL_W: usize = 320;
@@ -353,9 +358,10 @@ fn nmcli_connect(ssid: String, password: String, open: bool) -> Result<bool, Str
     }
 }
 
-/// Window + overlay renderer. Owns everything that draws.
-struct Ui<'a> {
-    canvas: Canvas<sdl2::video::Window>,
+/// Window (or surface, for screenshots) + overlay renderer.
+/// Owns everything that draws.
+struct Ui<'a, T: RenderTarget> {
+    canvas: Canvas<T>,
     camera_tex: Texture<'a>,
     debug_tex: Texture<'a>,
     panel: Panel<'a>,
@@ -363,7 +369,7 @@ struct Ui<'a> {
     preview_h: usize,
 }
 
-impl<'a> Ui<'a> {
+impl<'a, T: RenderTarget> Ui<'a, T> {
     /// Draw one frame: camera preview, panel, overlay effects.
     fn present(
         &mut self,
@@ -377,6 +383,7 @@ impl<'a> Ui<'a> {
         self.panel.sync();
         let c = &mut self.canvas;
 
+        c.set_draw_color(Color::RGBA(0, 0, 0, 255));
         c.clear();
 
         // camera preview (left) and panel (right)
@@ -391,15 +398,11 @@ impl<'a> Ui<'a> {
             Rect::new(0, 0, self.preview_w as u32, self.preview_h as u32),
         )
         .unwrap();
+        let panel_h = self.panel.texture().query().height;
         c.copy(
             self.panel.texture(),
             None,
-            Rect::new(
-                self.preview_w as i32,
-                0,
-                PANEL_W as u32,
-                self.preview_h as u32,
-            ),
+            Rect::new(self.preview_w as i32, 0, PANEL_W as u32, panel_h),
         )
         .unwrap();
 
@@ -462,8 +465,8 @@ impl<'a> Ui<'a> {
 }
 
 /// Corner brackets for a rectangle given as (x0, y0, x1, y1), inward.
-fn draw_brackets(
-    c: &mut Canvas<sdl2::video::Window>,
+fn draw_brackets<T: RenderTarget>(
+    c: &mut Canvas<T>,
     x0: i32,
     y0: i32,
     x1: i32,
@@ -502,7 +505,7 @@ fn border_rects(x0: i32, y0: i32, w: i32, h: i32, t: i32) -> [Rect; 4] {
 }
 
 /// Modal dialog box: filled panel, border, text lines and clickable buttons.
-fn draw_modal(c: &mut Canvas<sdl2::video::Window>, ui: &ModalUi) {
+fn draw_modal<T: RenderTarget>(c: &mut Canvas<T>, ui: &ModalUi) {
     c.set_blend_mode(BlendMode::Blend);
     let r = ui.box_rect;
     c.set_draw_color(Color::RGBA(10, 11, 16, 230));
@@ -536,7 +539,7 @@ fn draw_modal(c: &mut Canvas<sdl2::video::Window>, ui: &ModalUi) {
 }
 
 /// Draw a string with the embedded bitmap font onto the canvas.
-fn draw_text(c: &mut Canvas<sdl2::video::Window>, x0: i32, y0: i32, s: &str) {
+fn draw_text<T: RenderTarget>(c: &mut Canvas<T>, x0: i32, y0: i32, s: &str) {
     let mut x = x0;
     for ch in s.chars() {
         for (ry, row) in font::glyph(ch).iter().enumerate() {
@@ -564,8 +567,47 @@ fn draw_text(c: &mut Canvas<sdl2::video::Window>, x0: i32, y0: i32, s: &str) {
     }
 }
 
-fn print_usage() {
-    println!(
+/// Convert a full-resolution YUYV frame into the downscaled IYUV preview
+/// planes (Y at preview size, U/V at half). YUYV is 4:2:2; IYUV wants
+/// 4:2:0, so chroma is averaged over the block that shrinks to one sample.
+fn preview_planes_into(
+    frame: &[u8],
+    cam_w: usize,
+    cam_h: usize,
+    pw: usize,
+    ph: usize,
+    y_disp: &mut [u8],
+    u_disp: &mut [u8],
+    v_disp: &mut [u8],
+) {
+    let sx = cam_w / pw; // 2 or 1
+    let sy = cam_h / ph; // 2 or 1
+    for yd in 0..ph {
+        let src_row = (yd * sy * cam_w) * 2;
+        for xd in 0..pw {
+            y_disp[yd * pw + xd] = frame[src_row + xd * sx * 2];
+        }
+    }
+    for cy in 0..ph / 2 {
+        for cx in 0..pw / 2 {
+            let mut u = 0u32;
+            let mut v = 0u32;
+            let mut n = 0u32;
+            for r in 0..sy {
+                for j in 0..sx {
+                    let idx = (((cy * sy + r) * (cam_w / 2)) + cx * sx + j) * 4;
+                    u += frame[idx + 1] as u32;
+                    v += frame[idx + 3] as u32;
+                    n += 1;
+                }
+            }
+            u_disp[cy * (pw / 2) + cx] = (u / n) as u8;
+            v_disp[cy * (pw / 2) + cx] = (v / n) as u8;
+        }
+    }
+}
+
+fn print_usage() {    println!(
         "qrcodie — decode a Wi-Fi QR code with your webcam
 
 Usage: qrcodie [DEVICE]
@@ -866,31 +908,16 @@ fn main() -> Result<()> {
         }
 
         // Downscaled display texture: YUYV (4:2:2) -> IYUV (4:2:0).
-        let sx = cam_w / preview_w; // 2 or 1
-        let sy = cam_h / preview_h; // 2 or 1
-        for yd in 0..preview_h {
-            let src_row = (yd * sy * cam_w) * 2;
-            for xd in 0..preview_w {
-                y_disp[yd * preview_w + xd] = frame[src_row + xd * sx * 2];
-            }
-        }
-        for cy in 0..preview_h / 2 {
-            for cx in 0..preview_w / 2 {
-                let mut u = 0u32;
-                let mut v = 0u32;
-                let mut n = 0u32;
-                for r in 0..sy {
-                    for j in 0..sx {
-                        let idx = (((cy * sy + r) * (cam_w / 2)) + cx * sx + j) * 4;
-                        u += frame[idx + 1] as u32;
-                        v += frame[idx + 3] as u32;
-                        n += 1;
-                    }
-                }
-                u_disp[cy * (preview_w / 2) + cx] = (u / n) as u8;
-                v_disp[cy * (preview_w / 2) + cx] = (v / n) as u8;
-            }
-        }
+        preview_planes_into(
+            &frame,
+            cam_w,
+            cam_h,
+            preview_w,
+            preview_h,
+            &mut y_disp,
+            &mut u_disp,
+            &mut v_disp,
+        );
 
         ui.camera_tex
             .update_yuv(
@@ -1063,56 +1090,15 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use synth::{render_qr_frame, scan_frame};
 
-    /// Render text into a synthetic camera "frame": a greyscale luma buffer
-    /// containing a QR code. This exercises the exact same decode path as
-    /// live scanning (zedbar scanner, same config) without camera hardware.
-    fn render_qr_frame(text: &str, module: usize, quiet: usize, invert: bool) -> (Vec<u8>, u32) {
-        use qrcodegen::QrCode;
-
-        let qr = QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium).expect("qr encode");
-        let n = qr.size() as usize;
-        let dim = (n + 2 * quiet) * module;
-
-        let bg: u8 = if invert { 0 } else { 255 };
-        let fg: u8 = if invert { 255 } else { 0 };
-        let mut buf = vec![bg; dim * dim];
-        for y in 0..n {
-            for x in 0..n {
-                if qr.get_module(x as i32, y as i32) {
-                    for dy in 0..module {
-                        for dx in 0..module {
-                            let px = (quiet + x) * module + dx;
-                            let py = (quiet + y) * module + dy;
-                            buf[py * dim + px] = fg;
-                        }
-                    }
-                }
-            }
-        }
-        (buf, dim as u32)
-    }
-
-    fn scan_frame(frame: &[u8], dim: u32) -> Vec<String> {
-        let config = zedbar::DecoderConfig::new()
-            .enable(zedbar::config::QrCode)
-            .test_inverted(true)
-            .retry_undecoded_regions(true)
-            .scan_density(2, 2);
-        let mut scanner = zedbar::Scanner::with_config(config);
-        let mut img = zedbar::Image::from_gray(frame, dim, dim).expect("synthetic frame");
-        scanner
-            .scan(&mut img)
-            .iter()
-            .filter_map(|s| s.data_string().map(|d| d.trim_end().to_string()))
-            .collect()
-    }
-
+    /// Injects a synthetic frame into the decode path — exercises the exact
+    /// zedbar scanner config as live scanning, without camera hardware.
     #[test]
     fn decodes_wifi_payload_from_synthetic_frame() {
         let text = "WIFI:T:WPA;S:TestNet;P:hunter2;;";
         let (frame, dim) = render_qr_frame(text, 8, 4, false);
-        let found = scan_frame(&frame, dim);
+        let found = scan_frame(&frame, dim, dim);
         assert_eq!(found, vec![text]);
 
         // and the parsed credentials round-trip
@@ -1128,7 +1114,7 @@ mod tests {
         // Android shows inverted (white-on-black) QR codes in dark theme
         let text = "WIFI:T:WPA;S:DarkMode;P:n3ght;;";
         let (frame, dim) = render_qr_frame(text, 8, 4, true);
-        let found = scan_frame(&frame, dim);
+        let found = scan_frame(&frame, dim, dim);
         assert_eq!(found, vec![text]);
         assert_eq!(parse_wifi_string(&found[0]).unwrap().0, "DarkMode");
     }
@@ -1137,7 +1123,7 @@ mod tests {
     fn decodes_url_payload_but_does_not_connect() {
         let text = "https://github.com/jcbevns/qrcodie";
         let (frame, dim) = render_qr_frame(text, 8, 4, false);
-        let found = scan_frame(&frame, dim);
+        let found = scan_frame(&frame, dim, dim);
         assert_eq!(found, vec![text]);
         // non-Wi-Fi content must never produce credentials
         assert!(parse_wifi_string(&found[0]).is_none());
