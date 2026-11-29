@@ -8,7 +8,17 @@ repository = "https://github.com/jcbevns/qrcodie"
 
 [dependencies]
 rscam = "0.5"
-zedbar = { version = "0.7", default-features = false, features = ["qrcode"] }
+zedbar = { version = "0.7", default-features = false, features = [
+    "qrcode",
+    "sqcode",
+    "ean",
+    "code128",
+    "code39",
+    "code93",
+    "codabar",
+    "databar",
+    "i25",
+] }
 anyhow = "1.0"
 sdl2 = "0.37"
 libc = "0.2"

@@ -148,8 +148,8 @@ fn brightness_stats(luma: &[u8]) -> (f64, f64) {
 enum Status {
     Scanning,
     Failed,
-    NotWifi,
     Confirming,
+    CopyConfirm,
     Connecting,
     Connected,
     ConnectFailed,
@@ -161,8 +161,8 @@ impl Status {
         match self {
             Status::Scanning => "SCANNING",
             Status::Failed => "READING QR - HOLD STILL",
-            Status::NotWifi => "NOT A WIFI CODE",
             Status::Confirming => "CONNECT TO WIFI? Y/N",
+            Status::CopyConfirm => "COPY CONTENT? C / CLICK",
             Status::Connecting => "CONNECTING...",
             Status::Connected => "CONNECTED",
             Status::ConnectFailed => "CONNECT FAILED",
@@ -176,11 +176,148 @@ impl Status {
             Status::Failed => panel::WARN,
             Status::ConnectFailed => panel::ERR,
             Status::Connected => panel::OK,
-            Status::NotWifi => panel::DATA,
             Status::Confirming => panel::ACCENT,
+            Status::CopyConfirm => panel::DATA,
             Status::Connecting => panel::DATA,
             Status::Declined => (170, 170, 170, 255),
         }
+    }
+}
+
+/// What a decoded code is waiting on: connect to wifi, or copy content.
+enum Modal {
+    Wifi(Pending),
+    Content { text: String, kind: String },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ModalAction {
+    Connect,
+    Copy,
+    Skip,
+}
+
+struct BtnUi {
+    rect: Rect,
+    label: String,
+    color: Rgba,
+    action: ModalAction,
+}
+
+/// Fully computed dialog geometry: box rect, content lines and button rects,
+/// all in preview-area coordinates. A pure function so drawing and mouse
+/// hit-testing always agree.
+struct ModalUi {
+    box_rect: Rect,
+    lines: Vec<(String, Rgba)>,
+    buttons: Vec<BtnUi>,
+}
+
+type ModalDef = (
+    &'static str,
+    Vec<(String, Rgba)>,
+    Vec<(&'static str, Rgba, ModalAction)>,
+);
+
+fn modal_ui(modal: &Modal, area_w: usize, area_h: usize) -> ModalUi {
+    const LINE_H: i32 = 14;
+    const BTN_H: i32 = 21;
+    const PAD: i32 = 14;
+
+    let (title, lines, buttons): ModalDef =
+        match modal {
+            Modal::Wifi(p) => (
+                "WI-FI NETWORK",
+                vec![
+                    (format!("SSID: {}", p.ssid), (240, 240, 245, 255)),
+                    (
+                        format!(
+                            "PASSWORD: {}",
+                            if p.open() { "(open network)".to_string() } else { p.password.clone() }
+                        ),
+                        panel::DATA,
+                    ),
+                    (
+                        format!(
+                            "SECURITY: {}",
+                            if p.security.is_empty() {
+                                "auto".to_string()
+                            } else {
+                                p.security.clone()
+                            }
+                        ),
+                        panel::DATA,
+                    ),
+                    (
+                        if p.hidden { "(hidden network)".to_string() } else { String::new() },
+                        panel::DIM,
+                    ),
+                ],
+                vec![
+                    ("y: CONNECT", panel::OK, ModalAction::Connect),
+                    ("n: SKIP", panel::DIM, ModalAction::Skip),
+                ],
+            ),
+            Modal::Content { text, kind } => {
+                let mut wrapped = panel::wrap(text, 46);
+                let truncated = wrapped.len() > 10;
+                wrapped.truncate(10);
+                if truncated {
+                    wrapped.push("...".to_string());
+                }
+                let mut ls: Vec<(String, Rgba)> = wrapped
+                    .into_iter()
+                    .map(|l| (l, (240, 240, 245, 255)))
+                    .collect();
+                ls.insert(0, (format!("({kind})"), panel::DIM));
+                (
+                    "CODE CONTENT",
+                    ls,
+                    vec![
+                        ("c: COPY", panel::DATA, ModalAction::Copy),
+                        ("n: SKIP", panel::DIM, ModalAction::Skip),
+                    ],
+                )
+            }
+        };
+
+    let mut all: Vec<(String, Rgba)> = vec![(title.to_string(), panel::DIM)];
+    all.extend(lines);
+
+    // geometry
+    let line_w = all
+        .iter()
+        .map(|(s, _)| font::text_width(s) as i32)
+        .max()
+        .unwrap_or(0);
+    let btn_ws: Vec<i32> = buttons
+        .iter()
+        .map(|(label, _, _)| font::text_width(label) as i32 + 16)
+        .collect();
+    let btn_total: i32 = btn_ws.iter().sum::<i32>() + (btn_ws.len() as i32 - 1) * 12;
+    let box_w = line_w.max(btn_total) + PAD * 2;
+    let box_h = PAD + (all.len() as i32) * LINE_H + BTN_H + 10;
+    let bx = (area_w as i32 - box_w) / 2;
+    let by = (area_h as i32 - box_h) / 2;
+
+    // buttons sit centered under the text block
+    let mut btn_x = bx + (box_w - btn_total) / 2;
+    let btn_y = by + PAD + all.len() as i32 * LINE_H;
+    let mut btn_uis = Vec::new();
+    for ((label, color, action), w) in buttons.iter().zip(&btn_ws) {
+        btn_uis.push(BtnUi {
+            rect: Rect::new(btn_x, btn_y, *w as u32, BTN_H as u32),
+            label: label.to_string(),
+            color: *color,
+            action: *action,
+        });
+        btn_x += *w + 12;
+    }
+
+    ModalUi {
+        box_rect: Rect::new(bx, by, box_w as u32, box_h as u32),
+        lines: all,
+        buttons: btn_uis,
     }
 }
 
@@ -195,30 +332,6 @@ struct Pending {
 impl Pending {
     fn open(&self) -> bool {
         self.password.is_empty() || self.security == "nopass"
-    }
-
-    fn dialog_lines(&self) -> Vec<(String, Rgba)> {
-        vec![
-            ("WI-FI NETWORK".to_string(), panel::DIM),
-            (format!("SSID: {}", self.ssid), (240, 240, 245, 255)),
-            (
-                format!(
-                    "PASSWORD: {}",
-                    if self.open() { "(open network)" } else { &self.password }
-                ),
-                panel::DATA,
-            ),
-            (
-                format!(
-                    "SECURITY: {}",
-                    if self.security.is_empty() { "auto" } else { &self.security }
-                ),
-                panel::DATA,
-            ),
-            (if self.hidden { "(hidden network)" } else { "" }.to_string(), panel::DIM),
-            (String::new(), panel::DIM),
-            ("Y: CONNECT      N: SKIP".to_string(), panel::WARN),
-        ]
     }
 }
 
@@ -257,7 +370,7 @@ impl<'a> Ui<'a> {
         status: Status,
         flash: Option<Rgba>,
         qr_bbox: Option<[i32; 4]>,
-        dialog: Option<&[(String, Rgba)]>,
+        modal: Option<&ModalUi>,
         show_debug: bool,
         debug_label: &str,
     ) {
@@ -339,9 +452,9 @@ impl<'a> Ui<'a> {
             draw_text(c, 16, 10 + ph as i32 + 12, debug_label);
         }
 
-        // confirmation dialog
-        if let Some(lines) = dialog {
-            draw_dialog(c, lines, self.preview_w, self.preview_h);
+        // modal dialog (wifi confirm / copy content)
+        if let Some(ui) = modal {
+            draw_modal(c, ui);
         }
 
         c.present();
@@ -388,36 +501,37 @@ fn border_rects(x0: i32, y0: i32, w: i32, h: i32, t: i32) -> [Rect; 4] {
     ]
 }
 
-/// Centered confirmation dialog box.
-fn draw_dialog(
-    c: &mut Canvas<sdl2::video::Window>,
-    lines: &[(String, Rgba)],
-    area_w: usize,
-    area_h: usize,
-) {
-    let line_h = 14;
-    let max_w = lines
-        .iter()
-        .map(|(s, _)| font::text_width(s))
-        .max()
-        .unwrap_or(0) as i32;
-    let box_w = max_w + 28;
-    let box_h = (lines.len() * line_h + 18) as i32;
-    let bx = (area_w as i32 - box_w) / 2;
-    let by = (area_h as i32 - box_h) / 2;
-
+/// Modal dialog box: filled panel, border, text lines and clickable buttons.
+fn draw_modal(c: &mut Canvas<sdl2::video::Window>, ui: &ModalUi) {
     c.set_blend_mode(BlendMode::Blend);
+    let r = ui.box_rect;
     c.set_draw_color(Color::RGBA(10, 11, 16, 230));
-    let _ = c.fill_rect(Rect::new(bx, by, box_w as u32, box_h as u32));
+    let _ = c.fill_rect(r);
     c.set_draw_color(Color::RGBA(150, 120, 255, 255));
-    for r in border_rects(bx, by, box_w, box_h, 2) {
-        let _ = c.fill_rect(r);
+    for border in border_rects(r.x(), r.y(), r.width() as i32, r.height() as i32, 2) {
+        let _ = c.fill_rect(border);
     }
 
-    for (i, (line, color)) in lines.iter().enumerate() {
-        let (r, g, b, a) = *color;
-        c.set_draw_color(Color::RGBA(r, g, b, a));
-        draw_text(c, bx + 14, by + 10 + (i * line_h) as i32, line);
+    for (i, (line, color)) in ui.lines.iter().enumerate() {
+        let (cr, cg, cb, ca) = *color;
+        c.set_draw_color(Color::RGBA(cr, cg, cb, ca));
+        draw_text(c, r.x() + 14, r.y() + 10 + (i as i32) * 14, line);
+    }
+
+    for btn in &ui.buttons {
+        let b = btn.rect;
+        c.set_blend_mode(BlendMode::Blend);
+        c.set_draw_color(Color::RGBA(28, 30, 40, 255));
+        let _ = c.fill_rect(b);
+        let (cr, cg, cb, ca) = btn.color;
+        c.set_draw_color(Color::RGBA(cr, cg, cb, ca));
+        for border in border_rects(b.x(), b.y(), b.width() as i32, b.height() as i32, 1) {
+            let _ = c.fill_rect(border);
+        }
+        let tw = font::text_width(&btn.label) as i32;
+        let tx = b.x() + ((b.width() as i32 - tw) / 2).max(2);
+        let ty = b.y() + (b.height() as i32 - font::GLYPH_H as i32) / 2;
+        draw_text(c, tx, ty, &btn.label);
     }
 }
 
@@ -563,6 +677,7 @@ fn main() -> Result<()> {
     };
     ui.present(Status::Scanning, None, None, None, false, "");
 
+    let clipboard = video.clipboard();
     let mut event_pump = sdl.event_pump().unwrap();
     let mut last_decoded = String::new();
     let mut frame_count: u64 = 1;
@@ -570,7 +685,7 @@ fn main() -> Result<()> {
     let mut flash_until: u64 = 0;
     let mut flash_color: Rgba = panel::OK;
     let mut last_fail: (String, u64) = (String::new(), 0);
-    let mut pending: Option<Pending> = None;
+    let mut modal: Option<Modal> = None;
     let mut connecting: Option<JoinHandle<Result<bool, String>>> = None;
     let mut connecting_ssid: Option<String> = None;
     let mut last_decode_cost = Duration::ZERO;
@@ -596,57 +711,103 @@ fn main() -> Result<()> {
     let debug_uv = vec![128u8; cam_w * cam_h / 4];
 
     'running: loop {
-        // ---- events (state-dependent) ----
+        // ---- events (state-dependent): keyboard + mouse ----
         let mut quit = false;
+        let mut action: Option<ModalAction> = None;
         for event in event_pump.poll_iter() {
             match event {
                 Event::Quit { .. } => quit = true,
-                Event::KeyDown { keycode: Some(k), .. } => match k {
-                    Keycode::Q => quit = true,
-                    Keycode::D => {
-                        debug_view = !debug_view;
-                        ui.panel.log(
-                            &format!("decoder view: {}", if debug_view { "on" } else { "off" }),
-                            panel::DIM,
-                        );
-                    }
-                    // while confirming, Esc cancels the dialog instead of quitting
-                    Keycode::Escape if pending.is_some() => {
-                        pending = None;
-                        ui.panel.log("skipped", panel::DIM);
-                        println!("⏭️  Skipped connection");
-                        status = Status::Declined;
-                        flash_until = frame_count + 5;
-                        flash_color = (170, 170, 170, 255);
-                    }
-                    Keycode::Escape => quit = true,
-                    Keycode::N if pending.is_some() => {
-                        pending = None;
-                        ui.panel.log("skipped", panel::DIM);
-                        println!("⏭️  Skipped connection");
-                        status = Status::Declined;
-                        flash_until = frame_count + 5;
-                        flash_color = (170, 170, 170, 255);
-                    }
-                    Keycode::Y | Keycode::Return if pending.is_some() => {
-                        let p = pending.take().unwrap();
-                        let open = p.open();
-                        ui.panel
-                            .log(&format!("connecting to \"{}\"...", p.ssid), panel::DIM);
-                        println!("⏳ Connecting to {}...", p.ssid);
-                        connecting_ssid = Some(p.ssid.clone());
-                        connecting = Some(std::thread::spawn(move || {
-                            nmcli_connect(p.ssid, p.password, open)
-                        }));
-                        status = Status::Connecting;
-                    }
-                    _ => {}
+                Event::KeyDown { keycode: Some(k), .. } => match modal.as_ref() {
+                    Some(Modal::Wifi(_)) => match k {
+                        Keycode::Y | Keycode::Return => action = Some(ModalAction::Connect),
+                        Keycode::N | Keycode::Escape => action = Some(ModalAction::Skip),
+                        Keycode::Q => quit = true,
+                        _ => {}
+                    },
+                    Some(Modal::Content { .. }) => match k {
+                        Keycode::C | Keycode::Return => action = Some(ModalAction::Copy),
+                        Keycode::N | Keycode::Escape => action = Some(ModalAction::Skip),
+                        Keycode::Q => quit = true,
+                        _ => {}
+                    },
+                    None => match k {
+                        Keycode::Q | Keycode::Escape => quit = true,
+                        Keycode::D => {
+                            debug_view = !debug_view;
+                            ui.panel.log(
+                                &format!(
+                                    "decoder view: {}",
+                                    if debug_view { "on" } else { "off" }
+                                ),
+                                panel::DIM,
+                            );
+                        }
+                        _ => {}
+                    },
                 },
+                Event::MouseButtonDown {
+                    mouse_btn: sdl2::mouse::MouseButton::Left,
+                    x,
+                    y,
+                    ..
+                } => {
+                    if let Some(m) = modal.as_ref() {
+                        for btn in &modal_ui(m, preview_w, preview_h).buttons {
+                            if btn.rect.contains_point((x, y)) {
+                                action = Some(btn.action);
+                                break;
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
         if quit {
             break 'running;
+        }
+
+        // ---- apply modal actions (from keys or mouse) ----
+        match action {
+            Some(ModalAction::Connect) => {
+                if let Some(Modal::Wifi(p)) = modal.take() {
+                    let open = p.open();
+                    ui.panel
+                        .log(&format!("connecting to \"{}\"...", p.ssid), panel::DIM);
+                    println!("⏳ Connecting to {}...", p.ssid);
+                    connecting_ssid = Some(p.ssid.clone());
+                    connecting = Some(std::thread::spawn(move || {
+                        nmcli_connect(p.ssid, p.password, open)
+                    }));
+                    status = Status::Connecting;
+                }
+            }
+            Some(ModalAction::Copy) => {
+                if let Some(Modal::Content { text, .. }) = modal.take() {
+                    match clipboard.set_clipboard_text(&text) {
+                        Ok(()) => {
+                            ui.panel.log("copied to clipboard", panel::OK);
+                            println!("📋 Copied to clipboard");
+                            status = Status::Scanning;
+                            flash_color = panel::OK;
+                            flash_until = frame_count + 5;
+                        }
+                        Err(e) => {
+                            ui.panel
+                                .log(&format!("clipboard failed: {e}"), panel::ERR);
+                        }
+                    }
+                }
+            }
+            Some(ModalAction::Skip) => {
+                modal = None;
+                status = Status::Declined;
+                ui.panel.log("skipped", panel::DIM);
+                println!("⏭️  Skipped");
+                flash_until = frame_count + 5;
+                flash_color = (170, 170, 170, 255);
+            }
+            None => {}
         }
 
         // ---- check on the connect thread ----
@@ -755,7 +916,7 @@ fn main() -> Result<()> {
         let mut qr_bbox: Option<[i32; 4]> = None;
         let mut finder_bbox: Option<[i32; 4]> = None;
 
-        let decoding_allowed = pending.is_none() && connecting.is_none();
+        let decoding_allowed = modal.is_none() && connecting.is_none();
         let budget_ok = last_decode_cost < Duration::from_millis(50);
 
         if decoding_allowed && (budget_ok || frame_count.is_multiple_of(2)) {
@@ -765,12 +926,17 @@ fn main() -> Result<()> {
             let result = scanner.scan(&mut zimg);
             last_decode_cost = t0.elapsed();
 
-            if let Some(sym) = result.iter().find(|s| s.data_string().is_some()) {
+            if let Some(sym) = result
+                .iter()
+                .find(|s| s.data_string().is_some() && s.symbol_type() == zedbar::SymbolType::QrCode)
+                .or_else(|| result.iter().find(|s| s.data_string().is_some()))
+            {
                 let content = sym
                     .data_string()
                     .unwrap_or_default()
                     .trim_end()
                     .to_string();
+                let kind = format!("{:?}", sym.symbol_type());
                 if let Some(b) = sym.bounds() {
                     qr_bbox = Some([
                         b.x,
@@ -784,7 +950,7 @@ fn main() -> Result<()> {
                     flash_color = panel::OK;
                     flash_until = frame_count + 10;
                     ui.panel.log(
-                        &format!("[{:04}] decoded: {}", frame_count, content),
+                        &format!("[{:04}] decoded ({}): {}", frame_count, kind, content),
                         panel::DATA,
                     );
                     println!("\n🎯 QR Code detected and decoded!");
@@ -792,25 +958,28 @@ fn main() -> Result<()> {
 
                     match parse_wifi_string(&content) {
                         Some((ssid, password, security, hidden)) => {
-                            pending = Some(Pending {
-                                ssid,
+                            modal = Some(Modal::Wifi(Pending {
+                                ssid: ssid.clone(),
                                 password,
                                 security,
                                 hidden,
-                            });
+                            }));
                             status = Status::Confirming;
                             ui.panel.log(
-                                &format!(
-                                    "connect to \"{}\"? y/n in the window",
-                                    pending.as_ref().unwrap().ssid
-                                ),
+                                &format!("connect to \"{}\"? y/n in the window", ssid),
                                 panel::WARN,
                             );
                         }
                         None => {
-                            status = Status::NotWifi;
-                            ui.panel.log("not a wifi code", panel::WARN);
-                            println!("📄 Not a Wi-Fi QR code — continuing to scan...\n");
+                            modal = Some(Modal::Content {
+                                text: content.clone(),
+                                kind,
+                            });
+                            status = Status::CopyConfirm;
+                            ui.panel.log(
+                                "non-wifi content: c to copy, n to skip",
+                                panel::WARN,
+                            );
                         }
                     }
                 }
@@ -877,11 +1046,12 @@ fn main() -> Result<()> {
         });
 
         let flashing = flash_until > frame_count;
+        let modal_layout = modal.as_ref().map(|m| modal_ui(m, preview_w, preview_h));
         ui.present(
             status,
             flashing.then_some(flash_color),
             disp_bbox,
-            pending.as_ref().map(|p| p.dialog_lines()).as_deref(),
+            modal_layout.as_ref(),
             debug_view,
             debug_label,
         );

@@ -29,14 +29,18 @@ launcher, no terminal needed:
 - status pill: gray = scanning, yellow = QR found, red flash = decode
   failed (hold the code still), green flash = decoded
 - a confirmation dialog pops up in the window when a Wi-Fi code is read:
-  press `y`/`Enter` to connect or `n`/`Esc` to skip; `nmcli` runs in the
-  background so the window stays live
+  press `y`/`Enter` to connect or `n`/`Esc` to skip — or just click the
+  buttons; `nmcli` runs in the background so the window stays live
+- any other QR content (URLs, plain text) or barcode (EAN, UPC, Code 128,
+  ...) pops up a **copy dialog**: press `c`/`Enter` or click `c: COPY`
+  to copy it to the clipboard, `n`/`Esc` to skip
 - the log panel on the right lists every decode attempt, failure reason,
   and connection result
 
-Keys: `y` / `n` at the prompt, `q` / `Esc` quit. The app exits after a
-successful connect. No `sudo` needed — your user just needs permission
-to manage NetworkManager (the default on desktop installs).
+Keys: `y` / `n` / `c` at prompts (mouse works too), `d` decoder view,
+`q` / `Esc` quit. The app exits after a successful connect. No `sudo`
+needed — your user just needs permission to manage NetworkManager (the
+default on desktop installs).
 
 ## QR format
 
@@ -63,6 +67,11 @@ scan lines (no global black/white decision), retries undecoded finder
 regions at higher zoom, and can detect dark-mode (inverted) QR codes.
 Press `d` in the window to inspect the full-resolution luma frame the
 decoder receives.
+
+Besides QR codes, all common 1D barcode symbologies are enabled (EAN,
+UPC, Code 128/39/93, Codabar, Interleaved 2 of 5, GS1 DataBar) — scanned
+content that is not a Wi-Fi code opens the copy dialog instead of
+connecting. Clipboard uses SDL2 (X11/Wayland), no external tools.
 
 ## License
 

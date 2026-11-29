@@ -136,7 +136,7 @@ fn font_draw(buf: &mut [u8], w: usize, h: usize, x0: usize, y0: usize, s: &str, 
 }
 
 /// Split into display chunks of at most `cols` chars (breaking at spaces).
-fn wrap(s: &str, cols: usize) -> Vec<String> {
+pub fn wrap(s: &str, cols: usize) -> Vec<String> {
     if cols == 0 {
         return vec![s.to_string()];
     }
