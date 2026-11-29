@@ -40,7 +40,13 @@ qrcodie /dev/video2
 ## how
 
 zedbar — a pure-rust port of zbar, the engine behind cobang & zbarcam —
-decodes; nmcli connects. ~1.3 mb binary, no terminal needed.
+decodes; nmcli connects.
+
+## tiny
+
+- single ~1.3 MB binary
+- no daemon, no config, nothing in the background — it exits once connected
+- runtime needs only SDL2 + libv4l (system libs you already have on a desktop)
 
 ## hacking
 
@@ -50,4 +56,9 @@ nix-shell && cargo run --release
 
 ## license
 
-GPL-3.0-or-later · links zedbar (LGPL-3.0+), rscam, SDL2
+qrcodie is GPL-3.0-or-later.
+
+it's built from three free libraries: **zedbar** (the QR decoder,
+LGPL-3.0), **rscam** (camera access, MIT) and **SDL2** (window + clipboard,
+MIT). all free-software friendly, all credited here because good
+dependencies deserve the shout-out.
