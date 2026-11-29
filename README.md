@@ -13,13 +13,17 @@
 
 other codes (urls, text, barcodes) → `c` copies them to your clipboard.
 
+<img src="screenshots/main.png" width="80%"/>
+
+</div>
+
+## screenshots
+
 <p align="center">
   <img src="screenshots/01-scanning.png" width="32.5%"/>
   <img src="screenshots/02-connect.png" width="32.5%"/>
   <img src="screenshots/03-copy.png" width="32.5%"/>
 </p>
-
-</div>
 
 ## install
 
