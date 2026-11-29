@@ -20,20 +20,23 @@ cargo build --release
 ./target/release/qrcodie /dev/video2  # pick a camera
 ```
 
-The window shows the camera preview plus a log panel and status indicator:
+Everything happens in the window — you can launch it from a WM keybind or
+launcher, no terminal needed:
 
+- live camera preview (720p if the camera supports it, VGA fallback)
 - dim brackets at the frame corners while scanning; a bright box snaps
   around any QR code it finds
 - status pill: gray = scanning, yellow = QR found, red flash = decode
   failed (hold the code still), green flash = decoded
+- a confirmation dialog pops up in the window when a Wi-Fi code is read:
+  press `y`/`Enter` to connect or `n`/`Esc` to skip; `nmcli` runs in the
+  background so the window stays live
 - the log panel on the right lists every decode attempt, failure reason,
-  and connection result — including a reminder to answer the connect
-  prompt in the terminal
+  and connection result
 
-Keys: `q` / `Esc` quit. After scanning a Wi-Fi code it asks to confirm,
-connects with `nmcli`, and exits on success. No `sudo` needed — your user
-just needs permission to manage NetworkManager (the default on desktop
-installs).
+Keys: `y` / `n` at the prompt, `q` / `Esc` quit. The app exits after a
+successful connect. No `sudo` needed — your user just needs permission
+to manage NetworkManager (the default on desktop installs).
 
 ## QR format
 

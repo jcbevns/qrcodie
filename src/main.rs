@@ -1,20 +1,26 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use rscam::{Camera, Config};
+use sdl2::event::Event;
+use sdl2::keyboard::Keycode;
+use sdl2::messagebox::{show_simple_message_box, MessageBoxFlag};
 use sdl2::pixels::{Color, PixelFormatEnum};
 use sdl2::rect::Rect;
 use sdl2::render::{BlendMode, Canvas, Texture};
 use std::os::unix::fs::DirBuilderExt;
 use std::process::Command;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 mod font;
 mod panel;
 use panel::Panel;
 
-const CAM_W: usize = 640;
-const CAM_H: usize = 480;
 const PANEL_W: usize = 320;
-const WIN_W: usize = CAM_W + PANEL_W;
-const WIN_H: usize = CAM_H;
+const PREVIEW_W: usize = 640; // display width of the camera preview
+
+/// Candidate capture modes: prefer 720p (more pixels per QR module = faster,
+/// more reliable decodes of small codes); fall back to VGA.
+const MODES: &[(usize, usize, u32)] = &[(1280, 720, 10), (640, 480, 30)];
 
 type Rgba = (u8, u8, u8, u8);
 
@@ -120,6 +126,10 @@ fn list_video_devices() -> Vec<String> {
     found
 }
 
+fn fatal_popup(title: &str, msg: &str) {
+    let _ = show_simple_message_box(MessageBoxFlag::ERROR, title, msg, None);
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Status {
     Scanning,
@@ -127,6 +137,7 @@ enum Status {
     Failed,
     NotWifi,
     Confirming,
+    Connecting,
     Connected,
     ConnectFailed,
     Declined,
@@ -139,7 +150,8 @@ impl Status {
             Status::Locked => "QR FOUND - DECODING",
             Status::Failed => "DECODE FAILED - HOLD STILL",
             Status::NotWifi => "NOT A WIFI CODE",
-            Status::Confirming => "CHECK TERMINAL: CONNECT? Y/N",
+            Status::Confirming => "CONNECT TO WIFI? Y/N",
+            Status::Connecting => "CONNECTING...",
             Status::Connected => "CONNECTED",
             Status::ConnectFailed => "CONNECT FAILED",
             Status::Declined => "SKIPPED",
@@ -154,8 +166,65 @@ impl Status {
             Status::Connected => panel::OK,
             Status::NotWifi => panel::DATA,
             Status::Confirming => panel::ACCENT,
+            Status::Connecting => panel::DATA,
             Status::Declined => (170, 170, 170, 255),
         }
+    }
+}
+
+/// Wi-Fi credentials waiting for the user's confirmation.
+struct Pending {
+    ssid: String,
+    password: String,
+    security: String,
+    hidden: bool,
+}
+
+impl Pending {
+    fn open(&self) -> bool {
+        self.password.is_empty() || self.security == "nopass"
+    }
+
+    fn dialog_lines(&self) -> Vec<(String, Rgba)> {
+        vec![
+            ("WI-FI NETWORK".to_string(), panel::DIM),
+            (format!("SSID: {}", self.ssid), (240, 240, 245, 255)),
+            (
+                format!(
+                    "PASSWORD: {}",
+                    if self.open() { "(open network)" } else { &self.password }
+                ),
+                panel::DATA,
+            ),
+            (
+                format!(
+                    "SECURITY: {}",
+                    if self.security.is_empty() { "auto" } else { &self.security }
+                ),
+                panel::DATA,
+            ),
+            (if self.hidden { "(hidden network)" } else { "" }.to_string(), panel::DIM),
+            (String::new(), panel::DIM),
+            ("Y: CONNECT      N: SKIP".to_string(), panel::WARN),
+        ]
+    }
+}
+
+/// Run nmcli (meant for a worker thread so the window keeps refreshing).
+/// Ok(true) = connected. Err(msg) = nmcli reported a failure.
+fn nmcli_connect(ssid: String, password: String, open: bool) -> Result<bool, String> {
+    let mut cmd = Command::new("nmcli");
+    cmd.args(["device", "wifi", "connect", &ssid]);
+    if !open {
+        cmd.args(["password", &password]);
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to run nmcli: {e}"))?;
+    if output.status.success() {
+        Ok(true)
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
     }
 }
 
@@ -164,6 +233,8 @@ struct Ui<'a> {
     canvas: Canvas<sdl2::video::Window>,
     camera_tex: Texture<'a>,
     panel: Panel<'a>,
+    preview_w: usize,
+    preview_h: usize,
 }
 
 impl<'a> Ui<'a> {
@@ -173,6 +244,7 @@ impl<'a> Ui<'a> {
         status: Status,
         flash: Option<Rgba>,
         qr_bbox: Option<[i32; 4]>,
+        dialog: Option<&[(String, Rgba)]>,
     ) {
         self.panel.sync();
         let c = &mut self.canvas;
@@ -180,18 +252,35 @@ impl<'a> Ui<'a> {
         c.clear();
 
         // camera preview (left) and panel (right)
-        c.copy(&self.camera_tex, None, Rect::new(0, 0, CAM_W as u32, CAM_H as u32))
-            .unwrap();
+        c.copy(
+            &self.camera_tex,
+            None,
+            Rect::new(0, 0, self.preview_w as u32, self.preview_h as u32),
+        )
+        .unwrap();
         c.copy(
             self.panel.texture(),
             None,
-            Rect::new(CAM_W as i32, 0, PANEL_W as u32, CAM_H as u32),
+            Rect::new(
+                self.preview_w as i32,
+                0,
+                PANEL_W as u32,
+                self.preview_h as u32,
+            ),
         )
         .unwrap();
 
-        // dim scanner brackets at the frame corners
+        // dim scanner brackets at the preview corners
         c.set_draw_color(Color::RGBA(70, 80, 100, 255));
-        draw_brackets(c, 12, 12, CAM_W as i32 - 12, CAM_H as i32 - 12, 26, 3);
+        draw_brackets(
+            c,
+            12,
+            12,
+            self.preview_w as i32 - 12,
+            self.preview_h as i32 - 12,
+            26,
+            3,
+        );
 
         // bright brackets around the detected QR code
         if let Some([x0, y0, x1, y1]) = qr_bbox {
@@ -206,7 +295,7 @@ impl<'a> Ui<'a> {
         // flash border on success / failure
         if let Some((r, g, b, _)) = flash {
             c.set_draw_color(Color::RGBA(r, g, b, 230));
-            for rect in border_rects(0, 0, CAM_W as i32, CAM_H as i32, 6) {
+            for rect in border_rects(0, 0, self.preview_w as i32, self.preview_h as i32, 6) {
                 let _ = c.fill_rect(rect);
             }
         }
@@ -222,25 +311,34 @@ impl<'a> Ui<'a> {
         c.set_draw_color(Color::RGBA(r, g, b, a));
         draw_text(c, 18, 13, text);
 
+        // confirmation dialog
+        if let Some(lines) = dialog {
+            draw_dialog(c, lines, self.preview_w, self.preview_h);
+        }
+
         c.present();
     }
 }
 
-/// Corner brackets for a rectangle given as (x0, y0, x1, y1), inside-out.
-fn draw_brackets(c: &mut Canvas<sdl2::video::Window>, x0: i32, y0: i32, x1: i32, y1: i32, arm: i32, thick: i32) {
+/// Corner brackets for a rectangle given as (x0, y0, x1, y1), inward.
+fn draw_brackets(
+    c: &mut Canvas<sdl2::video::Window>,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    arm: i32,
+    thick: i32,
+) {
     let a = arm;
     let t = thick;
     let rects = [
-        // top-left
         Rect::new(x0, y0, a as u32, t as u32),
         Rect::new(x0, y0, t as u32, a as u32),
-        // top-right
         Rect::new(x1 - a, y0, a as u32, t as u32),
         Rect::new(x1 - t, y0, t as u32, a as u32),
-        // bottom-left
         Rect::new(x0, y1 - t, a as u32, t as u32),
         Rect::new(x0, y1 - a, t as u32, a as u32),
-        // bottom-right
         Rect::new(x1 - a, y1 - t, a as u32, t as u32),
         Rect::new(x1 - t, y1 - a, t as u32, a as u32),
     ];
@@ -262,6 +360,34 @@ fn border_rects(x0: i32, y0: i32, w: i32, h: i32, t: i32) -> [Rect; 4] {
     ]
 }
 
+/// Centered confirmation dialog box.
+fn draw_dialog(c: &mut Canvas<sdl2::video::Window>, lines: &[(String, Rgba)], area_w: usize, area_h: usize) {
+    let line_h = 14;
+    let max_w = lines
+        .iter()
+        .map(|(s, _)| font::text_width(s))
+        .max()
+        .unwrap_or(0) as i32;
+    let box_w = max_w + 28;
+    let box_h = (lines.len() * line_h + 18) as i32;
+    let bx = (area_w as i32 - box_w) / 2;
+    let by = (area_h as i32 - box_h) / 2;
+
+    c.set_blend_mode(BlendMode::Blend);
+    c.set_draw_color(Color::RGBA(10, 11, 16, 230));
+    let _ = c.fill_rect(Rect::new(bx, by, box_w as u32, box_h as u32));
+    c.set_draw_color(Color::RGBA(150, 120, 255, 255));
+    for r in border_rects(bx, by, box_w, box_h, 2) {
+        let _ = c.fill_rect(r);
+    }
+
+    for (i, (line, color)) in lines.iter().enumerate() {
+        let (r, g, b, a) = *color;
+        c.set_draw_color(Color::RGBA(r, g, b, a));
+        draw_text(c, bx + 14, by + 10 + (i * line_h) as i32, line);
+    }
+}
+
 /// Draw a string with the embedded bitmap font onto the canvas.
 fn draw_text(c: &mut Canvas<sdl2::video::Window>, x0: i32, y0: i32, s: &str) {
     let mut x = x0;
@@ -279,7 +405,12 @@ fn draw_text(c: &mut Canvas<sdl2::video::Window>, x0: i32, y0: i32, s: &str) {
                 }
             }
             if let Some(rs) = run.take() {
-                let _ = c.fill_rect(Rect::new(x + rs, y, (font::GLYPH_W as i32 - rs) as u32, 1));
+                let _ = c.fill_rect(Rect::new(
+                    x + rs,
+                    y,
+                    (font::GLYPH_W as i32 - rs) as u32,
+                    1,
+                ));
             }
         }
         x += (font::GLYPH_W + 1) as i32;
@@ -294,7 +425,8 @@ Usage: qrcodie [DEVICE]
 
   DEVICE  camera device (default: /dev/video0)
 
-Keys: q / Esc quits. After a successful connect the app exits."
+Keys: y/n confirm at the prompt, q quits. Everything happens in the
+window — no terminal needed. Exits after a successful connect."
     );
 }
 
@@ -311,19 +443,59 @@ fn main() -> Result<()> {
         .cloned()
         .unwrap_or_else(|| "/dev/video0".to_string());
 
-    println!("qrcodie — point your camera at a Wi-Fi QR code");
-    println!("Tips: keep the code clear, well-lit, and filling the brackets\n");
-
-    // Initialize SDL2
     let sdl = sdl2::init().unwrap();
     let video = sdl.video().unwrap();
 
+    // Initialize camera
+    let mut camera = match Camera::new(&device) {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!(
+                "Could not open {device}: {e}\n\nDevices found:\n{}",
+                list_video_devices().join("\n")
+            );
+            eprintln!("❌ {msg}");
+            fatal_popup("qrcodie — camera error", &msg);
+            bail!("could not open camera {device}");
+        }
+    };
+
+    // Pick the best capture mode the camera supports (starts streaming).
+    let mut cam_mode = None;
+    for &(w, h, fps) in MODES {
+        if camera
+            .start(&Config {
+                interval: (1, fps),
+                resolution: (w as u32, h as u32),
+                format: b"YUYV",
+                ..Default::default()
+            })
+            .is_ok()
+        {
+            cam_mode = Some((w, h, fps));
+            break;
+        }
+    }
+    let (cam_w, cam_h, fps) = match cam_mode {
+        Some(m) => m,
+        None => {
+            let msg = format!(
+                "Could not start a YUYV stream on {device}.\n\nThe camera may be in use by another application."
+            );
+            eprintln!("❌ {msg}");
+            fatal_popup("qrcodie — camera error", &msg);
+            bail!("could not start camera stream on {device}");
+        }
+    };
+
+    // Preview is displayed at half resolution for 720p (16:9) or 1:1 for VGA.
+    let preview_w = PREVIEW_W;
+    let preview_h = cam_h * PREVIEW_W / cam_w;
+    let win_w = preview_w + PANEL_W;
+    let win_h = preview_h;
+
     let window = video
-        .window(
-            "qrcodie — scan a Wi-Fi QR code",
-            WIN_W as u32,
-            WIN_H as u32,
-        )
+        .window("qrcodie — scan a Wi-Fi QR code", win_w as u32, win_h as u32)
         .position_centered()
         .build()
         .unwrap();
@@ -333,269 +505,286 @@ fn main() -> Result<()> {
     let texture_creator = canvas.texture_creator();
 
     let camera_tex = texture_creator
-        .create_texture_streaming(PixelFormatEnum::IYUV, CAM_W as u32, CAM_H as u32)
+        .create_texture_streaming(
+            PixelFormatEnum::IYUV,
+            preview_w as u32,
+            preview_h as u32,
+        )
         .unwrap();
 
-    let mut panel = Panel::new(&texture_creator, PANEL_W, CAM_H);
-    panel.log("starting scanner...", panel::DIM);
+    let mut panel = Panel::new(&texture_creator, PANEL_W, win_h);
+    panel.log(&format!("camera: {device} ({cam_w}x{cam_h} @{fps}fps)"), panel::DIM);
+    panel.log("show a wifi QR code to the camera", panel::DIM);
 
     let mut ui = Ui {
         canvas,
         camera_tex,
         panel,
+        preview_w,
+        preview_h,
     };
+    ui.present(Status::Scanning, None, None, None);
 
-    // Initialize camera
-    let mut camera = match Camera::new(&device) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("❌ Failed to open {}: {}", device, e);
-            eprintln!("💡 Devices found: {}", list_video_devices().join(", "));
-            bail!("could not open camera {}", device);
-        }
-    };
-
-    let camera_start = camera.start(&Config {
-        interval: (1, 30),
-        resolution: (CAM_W as u32, CAM_H as u32),
-        format: b"YUYV",
-        ..Default::default()
-    });
-
-    if let Err(e) = camera_start {
-        eprintln!("❌ Failed to start camera stream: {}", e);
-        eprintln!("💡 Camera may be in use by another application");
-        bail!("could not start camera stream on {}", device);
-    }
-
-    ui.panel.log(&format!("camera: {} ({}x{})", device, CAM_W, CAM_H), panel::DIM);
-    ui.present(Status::Scanning, None, None);
-
-    let mut last_decoded = String::new();
     let mut event_pump = sdl.event_pump().unwrap();
+    let mut last_decoded = String::new();
     let mut frame_count: u64 = 1;
     let mut status = Status::Scanning;
     let mut flash_until: u64 = 0;
     let mut flash_color: Rgba = panel::OK;
     let mut last_fail: (String, u64) = (String::new(), 0);
+    let mut pending: Option<Pending> = None;
+    let mut connecting: Option<JoinHandle<Result<bool, String>>> = None;
+    let mut connecting_ssid: Option<String> = None;
+    let mut last_decode_cost = Duration::ZERO;
+
+    // Reusable frame buffers
+    let mut y_full = vec![0u8; cam_w * cam_h];
+    let mut y_disp = vec![0u8; preview_w * preview_h];
+    let mut u_disp = vec![128u8; preview_w * preview_h / 4];
+    let mut v_disp = vec![128u8; preview_w * preview_h / 4];
 
     'running: loop {
-        // Handle events
+        // ---- events (state-dependent) ----
+        let mut quit = false;
         for event in event_pump.poll_iter() {
             match event {
-                sdl2::event::Event::Quit { .. } => break 'running,
-                sdl2::event::Event::KeyDown { keycode: Some(k), .. }
-                    if k == sdl2::keyboard::Keycode::Escape
-                        || k == sdl2::keyboard::Keycode::Q =>
-                {
-                    break 'running
-                }
+                Event::Quit { .. } => quit = true,
+                Event::KeyDown { keycode: Some(k), .. } => match k {
+                    Keycode::Q => quit = true,
+                    // while confirming, Esc cancels the dialog instead of quitting
+                    Keycode::Escape if pending.is_some() => {
+                        pending = None;
+                        ui.panel.log("skipped", panel::DIM);
+                        println!("⏭️  Skipped connection");
+                        status = Status::Declined;
+                        flash_until = frame_count + 10;
+                        flash_color = (170, 170, 170, 255);
+                    }
+                    Keycode::Escape => quit = true,
+                    Keycode::N if pending.is_some() => {
+                        pending = None;
+                        ui.panel.log("skipped", panel::DIM);
+                        println!("⏭️  Skipped connection");
+                        status = Status::Declined;
+                        flash_until = frame_count + 10;
+                        flash_color = (170, 170, 170, 255);
+                    }
+                    Keycode::Y | Keycode::Return if pending.is_some() => {
+                        let p = pending.take().unwrap();
+                        let open = p.open();
+                        ui.panel
+                            .log(&format!("connecting to \"{}\"...", p.ssid), panel::DIM);
+                        println!("⏳ Connecting to {}...", p.ssid);
+                        connecting_ssid = Some(p.ssid.clone());
+                        connecting = Some(std::thread::spawn(move || {
+                            nmcli_connect(p.ssid, p.password, open)
+                        }));
+                        status = Status::Connecting;
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
         }
+        if quit {
+            break 'running;
+        }
 
-        // Capture frame
+        // ---- check on the connect thread ----
+        if let Some(handle) = connecting.take() {
+            if handle.is_finished() {
+                match handle.join().unwrap_or_else(|_| Err("nmcli thread panicked".into())) {
+                    Ok(true) => {
+                        status = Status::Connected;
+                        if let Some(ssid) = connecting_ssid.take() {
+                            ui.panel.log(&format!("connected to \"{}\"", ssid), panel::OK);
+                        }
+                        println!("✅ Connected");
+                        ui.present(status, Some(panel::OK), None, None);
+                        std::thread::sleep(Duration::from_millis(1500));
+                        break 'running;
+                    }
+                    Ok(false) => {
+                        status = Status::ConnectFailed;
+                        flash_color = panel::ERR;
+                        flash_until = frame_count + 45;
+                        if let Some(ssid) = connecting_ssid.take() {
+                            ui.panel
+                                .log(&format!("could not connect to \"{}\"", ssid), panel::ERR);
+                        }
+                    }
+                    Err(e) => {
+                        status = Status::ConnectFailed;
+                        flash_color = panel::ERR;
+                        flash_until = frame_count + 45;
+                        ui.panel.log(&format!("connect failed: {e}"), panel::ERR);
+                        eprintln!("❌ connect failed: {e}");
+                    }
+                }
+            } else {
+                connecting = Some(handle); // still running
+            }
+        }
+
+        // ---- capture frame ----
         let frame = camera.capture()?;
         frame_count += 1;
 
-        // Luma plane: YUYV stores Y for every pixel at even byte offsets.
-        let mut y_plane = vec![0u8; CAM_W * CAM_H];
-        for i in 0..CAM_W * CAM_H {
-            y_plane[i] = frame[i * 2];
+        // Full-resolution luma for decoding.
+        for i in 0..cam_w * cam_h {
+            y_full[i] = frame[i * 2];
         }
 
-        // Chroma planes: YUYV is 4:2:2 (one U/V pair per two horizontal pixels);
-        // IYUV wants 4:2:0, so average vertically adjacent pairs.
-        let mut u_plane = vec![128u8; CAM_W * CAM_H / 4];
-        let mut v_plane = vec![128u8; CAM_W * CAM_H / 4];
-        for cy in 0..CAM_H / 2 {
-            for cx in 0..CAM_W / 2 {
-                let top = (cy * CAM_W + cx * 2) * 2;
-                let bot = top + CAM_W * 2;
-                u_plane[cy * (CAM_W / 2) + cx] =
-                    ((frame[top + 1] as u16 + frame[bot + 1] as u16) / 2) as u8;
-                v_plane[cy * (CAM_W / 2) + cx] =
-                    ((frame[top + 3] as u16 + frame[bot + 3] as u16) / 2) as u8;
+        // Downscaled display texture: YUYV (4:2:2) -> IYUV (4:2:0).
+        let sx = cam_w / preview_w; // 2 or 1
+        let sy = cam_h / preview_h; // 2 or 1
+        for yd in 0..preview_h {
+            let src_row = (yd * sy * cam_w) * 2;
+            for xd in 0..preview_w {
+                y_disp[yd * preview_w + xd] = frame[src_row + xd * sx * 2];
+            }
+        }
+        for cy in 0..preview_h / 2 {
+            for cx in 0..preview_w / 2 {
+                let mut u = 0u32;
+                let mut v = 0u32;
+                let mut n = 0u32;
+                for r in 0..sy {
+                    for j in 0..sx {
+                        let idx = (((cy * sy + r) * (cam_w / 2)) + cx * sx + j) * 4;
+                        u += frame[idx + 1] as u32;
+                        v += frame[idx + 3] as u32;
+                        n += 1;
+                    }
+                }
+                u_disp[cy * (preview_w / 2) + cx] = (u / n) as u8;
+                v_disp[cy * (preview_w / 2) + cx] = (v / n) as u8;
             }
         }
 
         ui.camera_tex
-            .update_yuv(None, &y_plane, CAM_W, &u_plane, CAM_W / 2, &v_plane, CAM_W / 2)
+            .update_yuv(
+                None,
+                &y_disp,
+                preview_w,
+                &u_disp,
+                preview_w / 2,
+                &v_disp,
+                preview_w / 2,
+            )
             .unwrap();
 
-        // Decode with rqrr's built-in adaptive thresholding — far more robust
-        // in uneven lighting than a single global threshold.
-        let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(CAM_W, CAM_H, |x, y| {
-            y_plane[y * CAM_W + x]
-        });
-        let grids = prepared.detect_grids();
+        // ---- decode (skipped while confirming or connecting) ----
+        let mut qr_bbox: Option<[i32; 4]> = None;
 
-        let qr_bbox: Option<[i32; 4]> = grids.first().map(|g| {
-            let mut bbox = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
-            for p in g.bounds.iter() {
-                bbox[0] = bbox[0].min((p.x - 8).max(0));
-                bbox[1] = bbox[1].min((p.y - 8).max(0));
-                bbox[2] = bbox[2].max((p.x + 8).min(CAM_W as i32));
-                bbox[3] = bbox[3].max((p.y + 8).min(CAM_H as i32));
-            }
-            bbox
-        });
+        if pending.is_none() && connecting.is_none() {
+            // Adaptive pacing: if decoding eats more than half the frame
+            // budget, only decode every other frame so the preview stays smooth.
+            let budget_ok = last_decode_cost < Duration::from_millis(50);
+            if budget_ok || frame_count.is_multiple_of(2) {
+                let t0 = Instant::now();
+                let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(
+                    cam_w, cam_h, |x, y| y_full[y * cam_w + x],
+                );
+                let grids = prepared.detect_grids();
+                last_decode_cost = t0.elapsed();
 
-        // A transient flash keeps its status visible for a while
-        let flashing = flash_until > frame_count;
-        if !flashing {
-            status = if grids.is_empty() {
-                Status::Scanning
-            } else {
-                Status::Locked
-            };
-        }
-
-        let mut do_connect: Option<(String, String, String, bool)> = None;
-
-        for grid in grids {
-            match grid.decode() {
-                Ok((_, content)) => {
-                    if content == last_decoded {
-                        continue;
+                let scale = preview_w as f32 / cam_w as f32;
+                qr_bbox = grids.first().map(|g| {
+                    let mut bbox = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+                    let pad = (8.0 * scale) as i32;
+                    for p in g.bounds.iter() {
+                        let x = (p.x as f32 * scale) as i32;
+                        let y = (p.y as f32 * scale) as i32;
+                        bbox[0] = bbox[0].min((x - pad).max(0));
+                        bbox[1] = bbox[1].min((y - pad).max(0));
+                        bbox[2] = bbox[2]
+                            .max((x + pad).min(preview_w as i32));
+                        bbox[3] = bbox[3]
+                            .max((y + pad).min(preview_h as i32));
                     }
+                    bbox
+                });
 
-                    last_decoded = content.clone();
-                    flash_color = panel::OK;
-                    flash_until = frame_count + 30;
-                    ui.panel
-                        .log(&format!("[{:04}] decoded: {}", frame_count, content), panel::DATA);
-                    println!("\n🎯 QR Code detected and decoded!");
-                    println!("Raw content: {}\n", content);
+                let flashing = flash_until > frame_count;
+                if !flashing {
+                    status = if grids.is_empty() {
+                        Status::Scanning
+                    } else {
+                        Status::Locked
+                    };
+                }
 
-                    match parse_wifi_string(&content) {
-                        Some((ssid, password, security, hidden)) => {
+                for grid in grids {
+                    match grid.decode() {
+                        Ok((_, content)) => {
+                            if content == last_decoded {
+                                continue;
+                            }
+
+                            last_decoded = content.clone();
+                            flash_color = panel::OK;
+                            flash_until = frame_count + 20;
                             ui.panel.log(
-                                &format!(
-                                    "connect to \"{}\"? answer y/n in the terminal",
-                                    ssid
-                                ),
-                                panel::WARN,
+                                &format!("[{:04}] decoded: {}", frame_count, content),
+                                panel::DATA,
                             );
-                            status = Status::Confirming;
-                            do_connect = Some((ssid, password, security, hidden));
+                            println!("\n🎯 QR Code detected and decoded!");
+                            println!("Raw content: {}\n", content);
+
+                            match parse_wifi_string(&content) {
+                                Some((ssid, password, security, hidden)) => {
+                                    pending = Some(Pending {
+                                        ssid,
+                                        password,
+                                        security,
+                                        hidden,
+                                    });
+                                    status = Status::Confirming;
+                                    ui.panel.log(
+                                        &format!(
+                                            "connect to \"{}\"? y/n in the window",
+                                            pending.as_ref().unwrap().ssid
+                                        ),
+                                        panel::WARN,
+                                    );
+                                }
+                                None => {
+                                    status = Status::NotWifi;
+                                    ui.panel.log("not a wifi code", panel::WARN);
+                                    println!("📄 Not a Wi-Fi QR code — continuing to scan...\n");
+                                }
+                            }
+                            break;
                         }
-                        None => {
-                            status = Status::NotWifi;
-                            ui.panel.log("not a wifi code", panel::WARN);
-                            println!("📄 Not a Wi-Fi QR code — continuing to scan...\n");
+                        Err(e) => {
+                            let msg = format!("{:?}", e);
+                            if last_fail.0 != msg || frame_count - last_fail.1 > 15 {
+                                last_fail = (msg.clone(), frame_count);
+                                status = Status::Failed;
+                                flash_color = panel::ERR;
+                                flash_until = frame_count + 10;
+                                ui.panel.log(
+                                    &format!("[{:04}] decode failed: {}", frame_count, msg),
+                                    panel::ERR,
+                                );
+                            }
                         }
-                    }
-                    break;
-                }
-                Err(e) => {
-                    // only flash/log each distinct failure (repeats every frame otherwise)
-                    let msg = format!("{:?}", e);
-                    if last_fail.0 != msg || frame_count - last_fail.1 > 30 {
-                        last_fail = (msg.clone(), frame_count);
-                        status = Status::Failed;
-                        flash_color = panel::ERR;
-                        flash_until = frame_count + 20;
-                        ui.panel.log(
-                            &format!("[{:04}] decode failed: {}", frame_count, msg),
-                            panel::ERR,
-                        );
                     }
                 }
             }
         }
 
-        ui.present(status, flashing.then_some(flash_color), qr_bbox);
-
-        // Connect flow runs after the frame is on screen, so the user can see
-        // the "check terminal" status while the prompt blocks.
-        if let Some((ssid, password, security, hidden)) = do_connect {
-            match connect_to_wifi(&ssid, &password, &security, hidden) {
-                Ok(true) => {
-                    status = Status::Connected;
-                    ui.panel.log(&format!("connected to \"{}\"", ssid), panel::OK);
-                    ui.panel.log("exiting...", panel::DIM);
-                    ui.present(status, Some(panel::OK), qr_bbox);
-                    println!("\n👋 Done — exiting.");
-                    std::thread::sleep(std::time::Duration::from_millis(1200));
-                    break 'running;
-                }
-                Ok(false) => {
-                    status = Status::Declined;
-                    ui.panel.log("skipped", panel::DIM);
-                    println!("\nContinuing to scan...\n");
-                }
-                Err(e) => {
-                    status = Status::ConnectFailed;
-                    ui.panel.log(&format!("connect failed: {e}"), panel::ERR);
-                    eprintln!("❌ {e:#}");
-                }
-            }
-        }
+        let flashing = flash_until > frame_count;
+        ui.present(
+            status,
+            flashing.then_some(flash_color),
+            qr_bbox,
+            pending.as_ref().map(|p| p.dialog_lines()).as_deref(),
+        );
     }
 
     Ok(())
-}
-
-/// Prompt and connect. Returns `Ok(true)` when the connection succeeded.
-fn connect_to_wifi(ssid: &str, password: &str, security: &str, hidden: bool) -> Result<bool> {
-    let open = password.is_empty() || security == "nopass";
-
-    println!("\n╔════════════════════════════════════════════╗");
-    println!("║  Wi-Fi Network Detected                    ║");
-    println!("╠════════════════════════════════════════════╣");
-    println!("║  SSID:     {:<30} ║", ssid);
-    println!(
-        "║  Password: {:<30} ║",
-        if open { "<open network>" } else { password }
-    );
-    println!(
-        "║  Security: {:<30} ║",
-        if security.is_empty() { "auto" } else { security }
-    );
-    println!(
-        "║  {:<42} ║",
-        if hidden { "(hidden network)" } else { "" }
-    );
-    println!("╚════════════════════════════════════════════╝");
-
-    print!("Connect to this network? [Y/n]: ");
-    std::io::Write::flush(&mut std::io::stdout()).unwrap();
-
-    let mut input = String::new();
-    let read = std::io::stdin().read_line(&mut input).unwrap_or(0);
-    let answer = input.trim().to_lowercase();
-    // EOF (no terminal attached) counts as "no" so we don't auto-connect blindly.
-    if read == 0 {
-        println!("⏭️  No terminal input — skipped connection");
-        return Ok(false);
-    }
-    if !(answer.is_empty() || answer == "y" || answer == "yes") {
-        println!("⏭️  Skipped connection");
-        return Ok(false);
-    }
-
-    println!("\n⏳ Connecting to {}...", ssid);
-
-    let mut cmd = Command::new("nmcli");
-    cmd.args(["device", "wifi", "connect", ssid]);
-    if !open {
-        cmd.args(["password", password]);
-    }
-    let output = cmd
-        .output()
-        .context("Failed to execute nmcli (is NetworkManager installed?)")?;
-
-    if output.status.success() {
-        println!("✅ Successfully connected to {}", ssid);
-        Ok(true)
-    } else {
-        eprintln!(
-            "❌ Failed to connect: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-        Ok(false)
-    }
 }
 
 #[cfg(test)]
