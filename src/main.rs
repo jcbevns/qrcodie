@@ -6,7 +6,6 @@ use sdl2::messagebox::{show_simple_message_box, MessageBoxFlag};
 use sdl2::pixels::{Color, PixelFormatEnum};
 use sdl2::rect::Rect;
 use sdl2::render::{BlendMode, Canvas, RenderTarget, Texture};
-use sdl2::surface::Surface;
 use std::os::unix::fs::DirBuilderExt;
 use std::process::Command;
 use std::thread::JoinHandle;
@@ -570,6 +569,7 @@ fn draw_text<T: RenderTarget>(c: &mut Canvas<T>, x0: i32, y0: i32, s: &str) {
 /// Convert a full-resolution YUYV frame into the downscaled IYUV preview
 /// planes (Y at preview size, U/V at half). YUYV is 4:2:2; IYUV wants
 /// 4:2:0, so chroma is averaged over the block that shrinks to one sample.
+#[allow(clippy::too_many_arguments)]
 fn preview_planes_into(
     frame: &[u8],
     cam_w: usize,

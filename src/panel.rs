@@ -78,6 +78,7 @@ impl<'a> Panel<'a> {
     }
 
     /// Drop the most recent log line (screenshot generator composes states).
+    #[cfg(test)]
     pub fn lines_last_removed(&mut self) {
         self.lines.pop();
         self.dirty = true;
