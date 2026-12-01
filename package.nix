@@ -8,7 +8,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "qrcodie";
-  version = "0.5.3";
+  version = "0.5.4";
 
   # prune the build dir, keep everything else
   src = lib.cleanSourceWith {

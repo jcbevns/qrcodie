@@ -238,16 +238,20 @@ type ModalDef = (
     Vec<(&'static str, Rgba, ModalAction)>,
 );
 
-fn modal_ui(modal: &Modal, area_w: usize, area_h: usize) -> ModalUi {
+fn modal_ui(
+    modal: &Modal,
+    area_w: usize,
+    area_h: usize,
+    can_connect: bool,
+) -> ModalUi {
     const LINE_H: i32 = 14;
     const BTN_H: i32 = 21;
     const PAD: i32 = 14;
 
     let (title, lines, buttons): ModalDef =
         match modal {
-            Modal::Wifi(p) => (
-                "WI-FI NETWORK",
-                vec![
+            Modal::Wifi(p) => {
+                let mut wifi_lines = vec![
                     (format!("SSID: {}", p.ssid), (240, 240, 245, 255)),
                     (
                         format!(
@@ -271,12 +275,29 @@ fn modal_ui(modal: &Modal, area_w: usize, area_h: usize) -> ModalUi {
                         if p.hidden { "(hidden network)".to_string() } else { String::new() },
                         panel::DIM,
                     ),
-                ],
-                vec![
-                    ("y: CONNECT", panel::OK, ModalAction::Connect),
-                    ("n: SKIP", panel::DIM, ModalAction::Skip),
-                ],
-            ),
+                ];
+                if !can_connect {
+                    wifi_lines.push((
+                        "no nmcli installed: copy only".to_string(),
+                        panel::WARN,
+                    ));
+                }
+                (
+                    "WI-FI NETWORK",
+                    wifi_lines,
+                    if can_connect {
+                        vec![
+                            ("y: CONNECT", panel::OK, ModalAction::Connect),
+                            ("n: SKIP", panel::DIM, ModalAction::Skip),
+                        ]
+                    } else {
+                        vec![
+                            ("c: COPY PASSWORD", panel::DATA, ModalAction::Copy),
+                            ("n: SKIP", panel::DIM, ModalAction::Skip),
+                        ]
+                    },
+                )
+            }
             Modal::Content { text, kind } => {
                 let mut wrapped = panel::wrap(text, 46);
                 let truncated = wrapped.len() > 10;
@@ -354,6 +375,61 @@ impl Pending {
     }
 }
 
+/// How we join a network. Detected once at startup so the dependency is
+/// visible up front, not discovered after scanning.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Backend {
+    Nmcli,
+    /// No supported network manager: codes can still be read and copied.
+    None,
+}
+
+impl Backend {
+    fn detect() -> Backend {
+        if which("nmcli").is_some() {
+            Backend::Nmcli
+        } else {
+            Backend::None
+        }
+    }
+
+    /// One-line description for the log panel.
+    fn describe(self) -> String {
+        match self {
+            Backend::Nmcli => {
+                let version = Command::new("nmcli")
+                    .arg("--version")
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .lines()
+                            .next()
+                            .map(|l| l.trim().to_string())
+                    })
+                    .unwrap_or_else(|| "nmcli".to_string());
+                format!("network: {version}")
+            }
+            Backend::None => "network: nmcli not found".to_string(),
+        }
+    }
+
+    fn can_connect(self) -> bool {
+        self == Backend::Nmcli
+    }
+}
+
+/// Look for an executable on PATH.
+fn which(prog: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os("PATH")
+        .and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join(prog))
+                .find(|p| p.is_file())
+        })
+}
+
 /// Run nmcli (meant for a worker thread so the window keeps refreshing).
 /// Ok(true) = connected. Err(msg) = nmcli reported a failure.
 fn nmcli_connect(ssid: String, password: String, open: bool) -> Result<bool, String> {
@@ -362,9 +438,13 @@ fn nmcli_connect(ssid: String, password: String, open: bool) -> Result<bool, Str
     if !open {
         cmd.args(["password", &password]);
     }
-    let output = cmd
-        .output()
-        .map_err(|e| format!("failed to run nmcli: {e}"))?;
+    let output = cmd.output().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "nmcli not found — this tool connects via NetworkManager".to_string()
+        } else {
+            format!("failed to run nmcli: {e}")
+        }
+    })?;
     if output.status.success() {
         Ok(true)
     } else {
@@ -614,7 +694,10 @@ Usage: qrcodie [DEVICE]
   DEVICE  camera device (default: /dev/video0)
 
 Keys: y connect, n skip, c copy, q quit. Everything happens in the
-window — no terminal needed. Exits after a successful connect."
+window — no terminal needed. Exits after a successful connect.
+
+Connecting requires NetworkManager (nmcli); without it, codes are
+shown with a copy button instead."
     );
 }
 
@@ -696,11 +779,21 @@ fn main() -> Result<()> {
         .create_texture_streaming(PixelFormatEnum::IYUV, preview_w as u32, preview_h as u32)
         .unwrap();
 
+    // Detect the network backend up front so the dependency is visible
+    // immediately rather than discovered at connect time.
+    let backend = Backend::detect();
+
     let mut panel = Panel::new(&texture_creator, PANEL_W, win_h);
     panel.log(
         &format!("camera: {device} ({cam_w}x{cam_h} @{fps}fps)"),
         panel::DIM,
     );
+    if backend.can_connect() {
+        panel.log(&backend.describe(), panel::DIM);
+    } else {
+        panel.log(&backend.describe(), panel::ERR);
+        panel.log("codes can be read + copied, not connected", panel::WARN);
+    }
     panel.log("show a wifi QR code to the camera", panel::DIM);
     panel.log("q: quit", panel::DIM);
 
@@ -753,7 +846,13 @@ fn main() -> Result<()> {
                     Some(Modal::Wifi(_)) => match k {
                         // connecting to an unknown network is destructive:
                         // require an explicit `y`, never a stray Enter
-                        Keycode::Y => action = Some(ModalAction::Connect),
+                        Keycode::Y => {
+                            action = Some(if backend.can_connect() {
+                                ModalAction::Connect
+                            } else {
+                                ModalAction::Copy
+                            })
+                        }
                         Keycode::N | Keycode::Escape => action = Some(ModalAction::Skip),
                         Keycode::Q => quit = true,
                         _ => {}
@@ -776,7 +875,7 @@ fn main() -> Result<()> {
                     ..
                 } => {
                     if let Some(m) = modal.as_ref() {
-                        for btn in &modal_ui(m, preview_w, preview_h).buttons {
+                        for btn in &modal_ui(m, preview_w, preview_h, backend.can_connect()).buttons {
                             if btn.rect.contains_point((x, y)) {
                                 action = Some(btn.action);
                                 break;
@@ -807,7 +906,13 @@ fn main() -> Result<()> {
                 }
             }
             Some(ModalAction::Copy) => {
-                if let Some(Modal::Content { text, .. }) = modal.take() {
+                let to_copy = match modal.take() {
+                    Some(Modal::Content { text, .. }) => Some(text),
+                    // no network backend: the useful thing to copy is the password
+                    Some(Modal::Wifi(p)) => Some(p.password),
+                    None => None,
+                };
+                if let Some(text) = to_copy {
                     match clipboard.set_clipboard_text(&text) {
                         Ok(()) => {
                             ui.panel.log("copied to clipboard", panel::OK);
@@ -1045,7 +1150,9 @@ fn main() -> Result<()> {
         });
 
         let flashing = flash_until > frame_count;
-        let modal_layout = modal.as_ref().map(|m| modal_ui(m, preview_w, preview_h));
+        let modal_layout = modal
+            .as_ref()
+            .map(|m| modal_ui(m, preview_w, preview_h, backend.can_connect()));
         ui.present(
             status,
             flashing.then_some(flash_color),
@@ -1097,6 +1204,17 @@ mod tests {
         assert_eq!(found, vec![text]);
         // non-Wi-Fi content must never produce credentials
         assert!(parse_wifi_string(&found[0]).is_none());
+    }
+
+    #[test]
+    fn backend_capability_matches_variant() {
+        assert!(Backend::Nmcli.can_connect());
+        assert!(!Backend::None.can_connect());
+    }
+
+    #[test]
+    fn which_returns_none_for_missing_program() {
+        assert!(which("qrcodie-definitely-not-a-real-program").is_none());
     }
 
     #[test]

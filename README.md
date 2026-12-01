@@ -50,7 +50,11 @@ decodes; nmcli connects.
 
 - single ~1.3 MB binary
 - no daemon, no config, nothing in the background — it exits once connected
-- runtime needs only SDL2 + libv4l (system libs you already have on a desktop)
+- needs: SDL2 + libv4l (display + camera), and **NetworkManager** (`nmcli`)
+  to actually join a network
+
+no nmcli? it still reads codes and offers to copy the password — the panel
+says so at startup instead of failing after you scan.
 
 ## trust
 

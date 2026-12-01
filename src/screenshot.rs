@@ -150,7 +150,7 @@ mod screenshots {
             security: "WPA".into(),
             hidden: false,
         });
-        let mui = modal_ui(&modal, PREVIEW_W, PH);
+        let mui = modal_ui(&modal, PREVIEW_W, PH, true);
         ui.panel
             .log(&format!("[0018] decoded: {}", payload), panel::DATA);
         ui.panel
@@ -172,7 +172,7 @@ mod screenshots {
             text: url.into(),
             kind: "QrCode".into(),
         };
-        let mui = modal_ui(&modal, PREVIEW_W, PH);
+        let mui = modal_ui(&modal, PREVIEW_W, PH, true);
         ui.panel.log(
             "[0042] decoded (QrCode): https://github.com/jcbevns/qrcodie",
             panel::DATA,

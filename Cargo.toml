@@ -1,6 +1,6 @@
 [package]
 name = "qrcodie"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2021"
 description = "Scan Wi-Fi QR codes with your webcam and connect via NetworkManager"
 license = "GPL-3.0-or-later"
