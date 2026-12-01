@@ -168,6 +168,8 @@ enum Status {
     Scanning,
     Failed,
     Confirming,
+    /// A Wi-Fi code was read but no backend can connect — copy it instead.
+    WifiCopyOnly,
     CopyConfirm,
     Connecting,
     Connected,
@@ -181,6 +183,7 @@ impl Status {
             Status::Scanning => "SCANNING",
             Status::Failed => "READING QR - HOLD STILL",
             Status::Confirming => "CONNECT TO WIFI? Y/N",
+            Status::WifiCopyOnly => "WIFI CODE - COPY ONLY",
             Status::CopyConfirm => "COPY CONTENT? C / CLICK",
             Status::Connecting => "CONNECTING...",
             Status::Connected => "CONNECTED",
@@ -196,6 +199,7 @@ impl Status {
             Status::ConnectFailed => panel::ERR,
             Status::Connected => panel::OK,
             Status::Confirming => panel::ACCENT,
+            Status::WifiCopyOnly => panel::WARN,
             Status::CopyConfirm => panel::DATA,
             Status::Connecting => panel::DATA,
             Status::Declined => (170, 170, 170, 255),
@@ -1079,7 +1083,11 @@ fn main() -> Result<()> {
                                 security,
                                 hidden,
                             }));
-                            status = Status::Confirming;
+                            status = if backend.can_connect() {
+                                Status::Confirming
+                            } else {
+                                Status::WifiCopyOnly
+                            };
                             ui.panel.log(
                                 &format!("connect to \"{}\"? y/n in the window", ssid),
                                 panel::WARN,

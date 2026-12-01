@@ -90,7 +90,8 @@ mod screenshots {
         let mut panel = Panel::new(&tc, PANEL_W, PH);
         panel.log("camera: /dev/video0 (1280x720 @10fps)", panel::DIM);
         panel.log("show a wifi QR code to the camera", panel::DIM);
-        panel.log("d: decoder view, q: quit", panel::DIM);
+        panel.log("network: nmcli tool, version 1.56.0", panel::DIM);
+        panel.log("q: quit", panel::DIM);
 
         let mut ui = Ui {
             canvas,
