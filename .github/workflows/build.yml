@@ -43,15 +43,16 @@ jobs:
           set -euo pipefail
           version='${{ steps.version.outputs.version }}'
           name="qrcodie-$version-linux-x86_64"
-          mkdir -p "dist/$name/bin" \
-                   "dist/$name/share/applications" \
-                   "dist/$name/share/icons/hicolor/scalable/apps"
+          stage="dist/stage/$name"
+          mkdir -p "$stage/bin" \
+                   "$stage/share/applications" \
+                   "$stage/share/icons/hicolor/scalable/apps"
           strip -s target/release/qrcodie
-          install -m755 target/release/qrcodie "dist/$name/bin/qrcodie"
+          install -m755 target/release/qrcodie "$stage/bin/qrcodie"
           install -m644 assets/qrcodie.svg \
-            "dist/$name/share/icons/hicolor/scalable/apps/qrcodie.svg"
-          install -m644 LICENSE README.md "dist/$name/"
-          cat > "dist/$name/share/applications/qrcodie.desktop" <<EOF
+            "$stage/share/icons/hicolor/scalable/apps/qrcodie.svg"
+          install -m644 LICENSE README.md "$stage/"
+          cat > "$stage/share/applications/qrcodie.desktop" <<EOF
           [Desktop Entry]
           Type=Application
           Name=qrcodie
@@ -63,7 +64,7 @@ jobs:
           Categories=Utility;Network;
           Keywords=qr;wifi;scanner;webcam;
           EOF
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          tar -C dist/stage -czf "dist/$name.tar.gz" "$name"
           # bare binary next to the tarball, same name
           cp target/release/qrcodie "dist/$name"
           ls -lh dist
@@ -72,7 +73,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: qrcodie-${{ steps.version.outputs.version }}-linux-x86_64
-          path: dist/*
+          path: |
+            dist/*.tar.gz
+            dist/qrcodie-*-linux-x86_64
           if-no-files-found: error
 
       - name: Publish release
