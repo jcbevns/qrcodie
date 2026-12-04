@@ -31,6 +31,10 @@ other codes (urls, text, barcodes) → `c` copies them to your clipboard.
 nix profile install github:jcbevns/qrcodie
 ```
 
+not on nix? grab the binary from
+[releases](https://github.com/jcbevns/qrcodie/releases) — needs SDL2,
+libv4l2 and NetworkManager from your distro
+
 ## run
 
 ```

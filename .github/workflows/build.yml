@@ -1,0 +1,88 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    # ubuntu 22.04 = glibc 2.35, the oldest still-common base, so the
+    # produced binary runs on anything at least that new
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libsdl2-dev libv4l-dev pkg-config
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Read version
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          version='${{ steps.version.outputs.version }}'
+          name="qrcodie-$version-linux-x86_64"
+          mkdir -p "dist/$name/bin" \
+                   "dist/$name/share/applications" \
+                   "dist/$name/share/icons/hicolor/scalable/apps"
+          strip -s target/release/qrcodie
+          install -m755 target/release/qrcodie "dist/$name/bin/qrcodie"
+          install -m644 assets/qrcodie.svg \
+            "dist/$name/share/icons/hicolor/scalable/apps/qrcodie.svg"
+          install -m644 LICENSE README.md "dist/$name/"
+          cat > "dist/$name/share/applications/qrcodie.desktop" <<EOF
+          [Desktop Entry]
+          Type=Application
+          Name=qrcodie
+          GenericName=Wi-Fi QR scanner
+          Comment=Point a webcam at a Wi-Fi QR code - the laptop joins the network
+          Exec=qrcodie
+          Terminal=false
+          Icon=qrcodie
+          Categories=Utility;Network;
+          Keywords=qr;wifi;scanner;webcam;
+          EOF
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          # bare binary next to the tarball, same name
+          cp target/release/qrcodie "dist/$name"
+          ls -lh dist
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: qrcodie-${{ steps.version.outputs.version }}-linux-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish release
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          name: qrcodie ${{ steps.version.outputs.version }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.tar.gz
+            dist/qrcodie-${{ steps.version.outputs.version }}-linux-x86_64
